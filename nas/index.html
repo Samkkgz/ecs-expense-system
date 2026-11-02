@@ -1,4 +1,4 @@
-<!-- ECS v4.20.1 - 公网首屏与缓存优化 -->
+<!-- ECS v4.20.2 - 发票上传与OCR一致性修复 -->
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -78,7 +78,7 @@
 <!-- 主应用 -->
 <div class="app-layout" id="appLayout">
   <div class="sidebar">
-    <div class="sidebar-header"><h2>🧾 ECS 报销 <span style="font-size:11px;opacity:0.5">v4.20.1</span></h2><small>NAS 自托管版</small></div>
+    <div class="sidebar-header"><h2>🧾 ECS 报销 <span style="font-size:11px;opacity:0.5">v4.20.2</span></h2><small>NAS 自托管版</small></div>
     <div class="sidebar-company" style="padding:8px 12px;border-bottom:1px solid rgba(255,255,255,0.1)">
       <select id="companySelector" class="form-select form-select-sm" style="width:100%;background:rgba(255,255,255,0.12);color:#fff;border:none;border-radius:6px;padding:6px 8px;font-size:13px" onchange="switchCompany(parseInt(this.value))">
         <option value="">加载中...</option>
@@ -867,7 +867,8 @@ async function loadInvoices() {
       var canDelete = currentUser.isAdmin || (!currentUser.isAdmin && (inv.status==='draft' || inv.status==='rejected' || inv.status==='pending'));
       var delBtn = canDelete ? ' <button class="btn btn-sm btn-outline-danger" onclick="deleteInvoice('+inv.id+')">✕</button>' : '';
       var userCell = currentUser.isAdmin ? '<td><small>'+(userMap[inv.uploaded_by]?(userMap[inv.uploaded_by].name||userMap[inv.uploaded_by].email||'-'):(inv.uploaded_by||'-'))+'</small></td>' : '';
-      return '<tr><td><input type="checkbox" class="inv-checkbox" data-id="'+inv.id+'" onchange="toggleSelect('+inv.id+',this.checked)"'+ckd+'></td>'+userCell+'<td><small>'+(inv.invoice_number||'-')+'</small></td><td><small>'+(inv.invoice_date||'-')+'</small></td><td><small>'+(inv.seller_name||'-').substring(0,20)+'</small></td><td><strong>¥'+parseFloat(inv.total_amount||0).toFixed(2)+'</strong></td><td><span class="badge bg-secondary">'+(cat?cat.name:'未分类')+'</span></td><td><span class="badge-status '+st+'">'+stText+'</span></td><td style="white-space:nowrap"><button class="btn btn-sm btn-outline-info" onclick="ocrInvoice('+inv.id+')" title="OCR识别">↻</button> <button class="btn btn-sm btn-outline-primary" onclick="editInvoice('+inv.id+')">✎</button>'+delBtn+'</td></tr>';
+      var ocrBtn = inv.status==='approved' ? '' : '<button class="btn btn-sm btn-outline-info" onclick="ocrInvoice('+inv.id+')" title="OCR识别">↻</button> ';
+      return '<tr><td><input type="checkbox" class="inv-checkbox" data-id="'+inv.id+'" onchange="toggleSelect('+inv.id+',this.checked)"'+ckd+'></td>'+userCell+'<td><small>'+(inv.invoice_number||'-')+'</small></td><td><small>'+(inv.invoice_date||'-')+'</small></td><td><small>'+(inv.seller_name||'-').substring(0,20)+'</small></td><td><strong>¥'+parseFloat(inv.total_amount||0).toFixed(2)+'</strong></td><td><span class="badge bg-secondary">'+(cat?cat.name:'未分类')+'</span></td><td><span class="badge-status '+st+'">'+stText+'</span></td><td style="white-space:nowrap">'+ocrBtn+'<button class="btn btn-sm btn-outline-primary" onclick="editInvoice('+inv.id+')">✎</button>'+delBtn+'</td></tr>';
     }).join('');
     var scb=document.getElementById('selectAllCheckbox');if(scb)scb.checked=false;updateSelectedCount();
   }
@@ -881,6 +882,10 @@ async function ocrInvoice(id) {
   diag('OCR started for invoice '+id);
   var inv = allInvoices.find(function(i){return i.id===id;});
   if (!inv) return;
+  if (inv.status === 'approved') {
+    showToast('已审批发票已锁定，不能重新识别','warning');
+    return;
+  }
   if (!currentUser.isAdmin && inv.status !== 'draft' && inv.status !== 'rejected') {
     showToast('已提交或已审批，不能识别修改','warning');
     return;
@@ -897,6 +902,7 @@ async function ocrInvoice(id) {
       body: JSON.stringify({record:{id:id,storage_path:inv.storage_path}})
     });
     var result = await r.json();
+    if (result.locked) { showToast(result.error||'已审批发票已锁定','warning'); return; }
     if (result.merged && result.data) {
       showToast('⚠️ 检测到重复发票（'+result.data.invoice_number+'），已合并到原记录并删除本条','warning');
       await loadInvoices();
@@ -904,6 +910,12 @@ async function ocrInvoice(id) {
       return;
     }
     if (result.success && result.data && (result.data.invoice_number || result.data.seller_name || result.data.total_amount)) {
+      if (result.db_save === true) {
+        showToast('✅ 识别完成','success');
+        await loadInvoices();
+        await editInvoice(id);
+        return;
+      }
       var ocrUp={};
       if(result.data.invoice_number)ocrUp.invoice_number=result.data.invoice_number;
       if(result.data.invoice_date)ocrUp.invoice_date=result.data.invoice_date;
@@ -911,7 +923,8 @@ async function ocrInvoice(id) {
       if(result.data.total_amount)ocrUp.total_amount=result.data.total_amount;
       if(result.data.project_location)ocrUp.project_location=result.data.project_location;
       ocrUp.raw_ocr_text=result.raw||'';
-      await sb.from('invoices').update(ocrUp).eq('id',id);
+      var {error: saveErr} = await sb.from('invoices').update(ocrUp).eq('id',id);
+      if (saveErr) throw new Error('保存OCR结果失败: '+saveErr.message);
       showToast('✅ 识别完成','success'); await loadInvoices(); await editInvoice(id); return;
     }
     
@@ -949,6 +962,7 @@ async function ocrInvoice(id) {
       body: JSON.stringify({record:{id:id,storage_path:inv.storage_path,image_base64:imgB64}})
     });
     var result2 = await r2.json();
+    if (result2.locked) { showToast(result2.error||'已审批发票已锁定','warning'); return; }
     if (result2.merged && result2.data) {
       showToast('⚠️ 检测到重复发票（'+result2.data.invoice_number+'），已合并到原记录并删除本条','warning');
       await loadInvoices();
@@ -956,9 +970,12 @@ async function ocrInvoice(id) {
       return;
     }
     if (result2.success && result2.data && (result2.data.invoice_number || result2.data.seller_name || result2.data.total_amount)) { 
-      // Save OCR results to DB via Supabase SDK (browser has network access)
-      var up={};if(result2.data.invoice_number)up.invoice_number=result2.data.invoice_number;if(result2.data.invoice_date)up.invoice_date=result2.data.invoice_date;if(result2.data.seller_name)up.seller_name=result2.data.seller_name;if(result2.data.total_amount)up.total_amount=result2.data.total_amount;if(result2.data.project_location)up.project_location=result2.data.project_location;up.raw_ocr_text=result2.raw||'';
-      sb.from('invoices').update(up).eq('id',id).then(function(r){if(r.error){showToast('保存OCR结果失败: '+r.error.message,'danger');return;}showToast('✅ 识别完成','success');});
+      if (result2.db_save !== true) {
+        var up={};if(result2.data.invoice_number)up.invoice_number=result2.data.invoice_number;if(result2.data.invoice_date)up.invoice_date=result2.data.invoice_date;if(result2.data.seller_name)up.seller_name=result2.data.seller_name;if(result2.data.total_amount)up.total_amount=result2.data.total_amount;if(result2.data.project_location)up.project_location=result2.data.project_location;up.raw_ocr_text=result2.raw||'';
+        var {error: fallbackSaveErr} = await sb.from('invoices').update(up).eq('id',id);
+        if (fallbackSaveErr) throw new Error('保存OCR结果失败: '+fallbackSaveErr.message);
+      }
+      showToast('✅ 识别完成','success');
     } else { showToast('⚠️ 无法自动识别，请手动填写','warning'); }
     diag('OCR result - success: '+result2.success+' data: '+(result2.data?JSON.stringify(result2.data):'empty'));
     await loadInvoices(); await editInvoice(id);

@@ -283,6 +283,17 @@ def find_duplicate_invoice(parsed, invoice_id):
     return None
 
 
+def get_invoice_status(invoice_id):
+    """Read the current invoice status before OCR writes any fields."""
+    ok, rows = supabase_api(
+        f"invoices?select=id,status&id=eq.{invoice_id}&limit=1",
+        "GET",
+    )
+    if ok and isinstance(rows, list) and rows:
+        return rows[0].get("status")
+    return None
+
+
 def delete_invoice_with_storage(invoice_id, storage_path):
     """删除数据库记录，并尽力清理对应的 Storage 文件（失败不阻塞）。"""
     try:
@@ -343,6 +354,10 @@ class OCRHandler(BaseHTTPRequestHandler):
             return
 
         print(f"[OCR] Request: id={invoice_id} path={storage_path} has_image={'YES' if image_base64 else 'NO'}", flush=True)
+
+        if get_invoice_status(invoice_id) == "approved":
+            self._json(200, {"success": False, "locked": True, "error": "已审批发票已锁定"})
+            return
 
         # === PATH A: Image-based OCR (main flow) ===
         # Frontend renders PDF to image, sends image_base64.

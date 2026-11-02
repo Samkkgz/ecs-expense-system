@@ -52,6 +52,7 @@ DEFAULT_WATCH_DIR = os.path.expanduser(
 #   1. 显式设置环境变量 ECS_NAS_HOST 时，只使用该地址（兼容旧行为）
 #   2. 未设置时依次探测：局域网直连（192.168.3.150，同网段最快最稳）
 #      → Tailscale 内网（100.105.75.56，外出/跨网段时可用）
+#      → 公网入口（前两条链路均不可达时兜底）
 # 当前地址不可达会自动切换到下一个可用地址；恢复后优先回切局域网。
 _explicit_nas_host = os.environ.get("ECS_NAS_HOST", "").strip().rstrip("/")
 if _explicit_nas_host:
@@ -60,6 +61,7 @@ else:
     NAS_HOSTS = [
         "http://192.168.3.150:18000",
         "http://100.105.75.56:18000",
+        "https://expense.bsctradingpty.top:9443",
     ]
 
 

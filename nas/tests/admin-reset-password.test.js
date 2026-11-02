@@ -15,9 +15,9 @@ const migrationSql = fs.readFileSync(
 const versions = fs.readFileSync(path.join(repoRoot, 'VERSIONS.md'), 'utf8');
 
 test('version markers remain consistent', () => {
-  assert.match(indexHtml, /ECS v4\.20\.1/);
-  assert.match(indexHtml, />v4\.20\.1<\/span>/);
-  assert.match(versions, /## v4\.20\.1 \(2026-10-28\)/);
+  assert.match(indexHtml, /ECS v4\.20\.2/);
+  assert.match(indexHtml, />v4\.20\.2<\/span>/);
+  assert.match(versions, /## v4\.20\.2 \(2026-11-02\)/);
 });
 
 test('user management renders password reset only in the super admin branch', () => {
