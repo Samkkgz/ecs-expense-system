@@ -697,11 +697,6 @@ def _process_file_inner(filepath, conn, abs_watch, rel_path):
             upsert_record(conn, rel_path, file_hash, file_size, modified_at)
             # 继续执行上传流程
 
-    if record is not None and record[0] == file_hash:
-        log.debug(f"⏭ 跳过（内容未变）: {rel_path}")
-        upsert_record(conn, rel_path, file_hash, file_size, modified_at)
-        return
-
     filename = os.path.basename(filepath)
 
     # 查重：查询 NAS 数据库是否已有相同文件
@@ -1066,7 +1061,12 @@ def reupload_from_imported(watch_dir, conn):
 # ============================================================
 
 def cleanup():
-    if os.path.exists(PID_FILE):
+    try:
+        with open(PID_FILE, encoding="ascii") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return
+    if pid == os.getpid():
         os.remove(PID_FILE)
 
 
