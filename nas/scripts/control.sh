@@ -8,6 +8,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAIN_SCRIPT="${SCRIPT_DIR}/auto_upload_invoices.py"
 PID_FILE="/tmp/auto_upload_invoices.pid"
 LOG_FILE="/tmp/auto_upload_invoices.log"
+LAUNCH_DOMAIN="gui/$(id -u)"
+UPLOAD_LABEL="com.ecs.auto-upload"
+WATCHDOG_LABEL="com.ecs.auto-upload-watchdog"
 
 # 颜色
 GREEN='\033[0;32m'
@@ -67,6 +70,16 @@ case "${1:-status}" in
         else
             echo -e "${YELLOW}⚠ 未运行${NC}"
             echo "   启动: bash $0 start"
+        fi
+        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1; then
+            echo "   LaunchAgent: 已加载"
+        else
+            echo "   LaunchAgent: 未加载（执行 auto-on 修复）"
+        fi
+        if launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" >/dev/null 2>&1; then
+            echo "   看门狗: 已加载"
+        else
+            echo "   看门狗: 未加载（执行 auto-on 修复）"
         fi
         ;;
     restart)
@@ -141,16 +154,36 @@ PLIST_EOF
 </dict>
 </plist>
 WATCHDOG_PLIST_EOF
-        launchctl load "$PLIST_DST" 2>/dev/null || true
-        launchctl load "$WATCHDOG_PLIST_DST" 2>/dev/null || true
-        echo -e "${GREEN}✅ 已设置登录时自启动（监听 + 看门狗）${NC}"
-        echo "   取消: bash $0 disable-auto"
+        launchctl enable "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" 2>/dev/null || true
+        launchctl enable "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" 2>/dev/null || true
+        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1; then
+            launchctl kickstart -k "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" || exit 1
+        else
+            launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST_DST" || exit 1
+        fi
+        for _ in {1..20}; do
+            [ -s "$PID_FILE" ] && break
+            sleep 0.5
+        done
+        if launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" >/dev/null 2>&1; then
+            launchctl kickstart "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" || exit 1
+        else
+            launchctl bootstrap "$LAUNCH_DOMAIN" "$WATCHDOG_PLIST_DST" || exit 1
+        fi
+        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1 \
+            && launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" >/dev/null 2>&1; then
+            echo -e "${GREEN}✅ 已设置登录时自启动（监听 + 看门狗均加载成功）${NC}"
+            echo "   取消: bash $0 disable-auto"
+        else
+            echo -e "${RED}❌ LaunchAgent 加载校验失败${NC}"
+            exit 1
+        fi
         ;;
     disable-auto)
         PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload.plist"
         WATCHDOG_PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload-watchdog.plist"
-        launchctl unload "$PLIST_DST" 2>/dev/null || true
-        launchctl unload "$WATCHDOG_PLIST_DST" 2>/dev/null || true
+        launchctl bootout "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" 2>/dev/null || true
+        launchctl bootout "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" 2>/dev/null || true
         rm -f "$PLIST_DST" "$WATCHDOG_PLIST_DST"
         echo -e "${GREEN}✅ 已取消登录时自启动（含看门狗）${NC}"
         ;;

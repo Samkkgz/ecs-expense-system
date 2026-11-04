@@ -30,6 +30,7 @@ fixed_hash = "fixed-hash"
 calls = []
 
 module.DEFAULT_WATCH_DIR = watch_dir
+module.log.disabled = True
 module.get_record = lambda conn, rel: (fixed_hash, file_size, modified_at)
 module.check_nas_duplicate = lambda filename, size: False
 module.wait_file_stable = lambda path: True

@@ -1,5 +1,31 @@
 # ECS Expense System - Version History
 
+## v4.20.3 (2026-11-04) - 自动上传守护复发修复
+
+### 复发与根因
+- 2026-11-04 自动上传再次停止：`com.ecs.auto-upload` 与 `com.ecs.auto-upload-watchdog` 均未加载到当前用户的 launchd 域，上传进程、PID、心跳和日志均不存在。
+- 两个 plist 文件仍存在且 `plutil -lint` 通过；本地 SQLite 最后一条成功记录为 2026-11-02 09:43，`Nov 2026` 目录中的 1 张发票从 11 月 2 日起未扫描。
+- `control.sh enable-auto` 原先使用旧式 `launchctl load` 且吞掉错误，没有校验服务是否真正加载；同时 watchdog 缺少启动宽限期，实测会在新进程启动 3 秒、心跳尚未生成时将主进程杀掉。
+
+### 防复发机制
+- watchdog 新增 120 秒启动宽限期，并忽略上一实例遗留的旧心跳，避免开机或重载时误杀正在启动的主进程。
+- `auto-on` 改为 `launchctl enable/bootstrap/kickstart`，主监听先启动并等待 PID 建立后再启动 watchdog，最后校验两个 LaunchAgent 均已加载。
+- `status` 同时显示监听进程、主 LaunchAgent、watchdog LaunchAgent 状态，不再只检查 PID。
+- 新增 `nas/tests/auto-upload-watchdog.test.js`，覆盖启动宽限、旧心跳、超时恢复和 control.sh 加载校验。
+
+### 恢复与生产数据变更登记
+- 数据来源：`Nov 2026/dzfp_26952000004695499186_?? 市雅壳科技有限 ??_2026 1103190216.pdf`。
+- 影响范围：`public.invoices` 新增 `ID 309` 1 行；Storage 路径 `1/2026/11/1793790958497.pdf`，`status=draft`，`invoice_date=2026-11-01`，`file_size=274001`，归属 `sam.lu@ecsomni.com`（公司 1）。
+- 本地文件已移入 `_imported/Nov 2026/`；`_failed/` 无待重试发票，监听目录无待处理发票。
+- 回滚基线：Git `77ecd1a9bf4ba4d4d8fa84f7b54e80093dce8aaa`；修改前文件备份位于 `/private/tmp/ecs-auto-upload-backup-20261104-1920/`。
+
+### 验证
+- Node 全量回归：`16 passed / 0 failed`；`bash -n nas/scripts/control.sh` 通过。
+- 重传测试已改为静默日志，复核生产库 `ID >= 309` 仅有真实补传记录 `ID 309`，无测试数据残留。
+- LaunchAgent 与 watchdog 均加载成功；主监听 PID `13406` 运行中，watchdog 实测记录“检查正常”。
+- 真实 Chrome 生产实测：页面 `v4.20.2`，发票管理首行显示本次补传记录（Sam.Lu / 2026-11-01 / ¥0.00 / 未分类 / 待提交），Console 0 error、0 warning。
+- 本次仅更新本机自动上传 helper；NAS 前端与数据库 Schema 未部署变更，生产页面继续保持 `v4.20.2`。
+
 ## v4.20.2 (2026-11-02)
 
 ### 发票上传与 OCR 一致性修复

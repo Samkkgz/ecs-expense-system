@@ -16,6 +16,9 @@ HEARTBEAT_FILE = "/tmp/auto_upload_invoices.heartbeat"
 WATCHDOG_LOG = "/tmp/auto_upload_watchdog.log"
 PLIST_LABEL = "com.ecs.auto-upload"
 STALE_SECONDS = int(os.environ.get("WATCHDOG_STALE_SECONDS", "300"))
+STARTUP_GRACE_SECONDS = int(
+    os.environ.get("WATCHDOG_STARTUP_GRACE_SECONDS", "120")
+)
 
 
 def log(msg):
@@ -51,6 +54,13 @@ def restart_watcher():
         subprocess.run(["bash", control_sh, "restart"], stdout=open(WATCHDOG_LOG, "a"), stderr=subprocess.STDOUT)
 
 
+def file_age(path):
+    try:
+        return max(0.0, time.time() - os.path.getmtime(path))
+    except OSError:
+        return None
+
+
 def main():
     try:
         pid = int(open(PID_FILE, encoding="ascii").read().strip())
@@ -62,14 +72,26 @@ def main():
         restart_watcher()
         return
 
-    try:
-        last = float(open(HEARTBEAT_FILE, encoding="ascii").read().strip())
-    except (OSError, ValueError):
+    pid_age = file_age(PID_FILE)
+    heartbeat_age = file_age(HEARTBEAT_FILE)
+    if heartbeat_age is None:
+        if pid_age is not None and pid_age < STARTUP_GRACE_SECONDS:
+            log(
+                f"启动保护: PID {pid} 已运行 {pid_age:.0f}s，"
+                f"尚未生成心跳，暂不重启"
+            )
+            return
         log("心跳文件缺失，判定异常，执行重启")
         restart_watcher()
         return
 
-    age = int(time.time() - last)
+    age = int(heartbeat_age)
+    if age > STALE_SECONDS and pid_age is not None and pid_age < STARTUP_GRACE_SECONDS:
+        log(
+            f"启动保护: PID {pid} 已运行 {pid_age:.0f}s，"
+            f"旧心跳 {age}s 仍在启动宽限期内，暂不重启"
+        )
+        return
     if age > STALE_SECONDS:
         log(f"心跳超时 {age}s > {STALE_SECONDS}s，判定假死，执行重启")
         restart_watcher()
