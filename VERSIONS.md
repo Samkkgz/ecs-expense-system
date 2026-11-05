@@ -1,5 +1,29 @@
 # ECS Expense System - Version History
 
+## v4.20.4 (2026-11-05) - 自动上传扫描假死检测
+
+### 复发与根因
+- 2026-11-05 21:43 用户将 `dzfp_26447000002182383320_广州逸创网络有限公司_20261105022725.pdf` 放入 `Nov 2026/`；主进程 PID `13406` 存活，进程心跳和日志持续正常，但扫描始终返回 0 个文件，发票滞留约 19 分钟。
+- 用同一份代码、同一去重库手工执行 `scan_directory` 可以立即发现该文件；重启主进程后 22:02:36 立即完成上传并归档，证明 NAS 和文件本身正常。
+- 根因定位为长驻进程目录扫描静默失效：`os.walk` 默认 `onerror=None` 会吞掉权限/IO 错误，原心跳只证明循环还活着，不能证明监听目录实际可读；休眠/长时间运行后 macOS 文件访问状态变化是本次最可能的直接诱因（当前 launchd 测试任务可正常读取目录，重启后恢复）。
+
+### 防复发机制
+- 主进程新增扫描心跳 `/tmp/auto_upload_invoices.scan`，只有目录扫描成功时才更新。
+- `scan_directory` 先显式 `listdir` 校验监听根目录；`os.walk` 增加 `onerror` 记录，任何目录读取失败都会写错误日志并停止推进扫描心跳。
+- 看门狗新增扫描心跳检查：扫描心跳缺失或超过 600 秒未更新时重启主进程；若监听目录本身不可读，则只告警不重启，避免权限全局限入时反复重启。
+- 新增 `nas/tests/auto-upload-scan-health.test.js`，覆盖扫描成功、目录不可读、扫描停滞重启、权限缺失保护和启动宽限。
+
+### 生产数据变更登记
+- 数据来源：`Nov 2026/dzfp_26447000002182383320_广州逸创网络有限公司_20261105022725.pdf`。
+- 影响范围：`public.invoices` 新增 `ID 311` 1 行；`storage_path=1/2026/11/1793887355328.pdf`，`file_size=69793`，`invoice_date=2026-11-01`，`status=draft`，`company_id=1`。
+- 本地文件已移入 `_imported/Nov 2026/`；`_failed/` 无待重试发票，监听目录当前无待处理发票。
+- 回滚基线：Git `7851bd0`；修改前备份位于 `/private/tmp/ecs-auto-upload-backup-20261105-2205/`。
+
+### 验证
+- `node --test nas/tests/*.test.js`、`bash -n nas/scripts/control.sh`、`python3 -m py_compile nas/scripts/auto_upload_invoices.py nas/scripts/watchdog.py` 通过。
+- 重启后扫描心跳持续更新，主进程与 watchdog 正常运行，生产库 `ID 311` 与页面记录一致。
+- 本次仅更新本机自动上传 helper；NAS 前端与数据库 Schema 未部署变更，生产页面继续保持 `v4.20.2`。
+
 ## v4.20.3 (2026-11-04) - 自动上传守护复发修复
 
 ### 复发与根因

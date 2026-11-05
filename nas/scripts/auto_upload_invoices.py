@@ -103,11 +103,17 @@ def _headers(extra=None):
 PID_FILE = "/tmp/auto_upload_invoices.pid"
 LOG_FILE = "/tmp/auto_upload_invoices.log"
 HEARTBEAT_FILE = "/tmp/auto_upload_invoices.heartbeat"
+SCAN_HEARTBEAT_FILE = "/tmp/auto_upload_invoices.scan"
 HEARTBEAT_INTERVAL = 300        # 心跳日志间隔（秒）
 SCAN_INTERVAL = 5            # 扫描间隔（秒）
 STABLE_INTERVAL = 1.0        # 文件稳定性检测间隔
 STABLE_COUNT = 3             # 连续稳定才算写完
 UPLOAD_TIMEOUT = 120         # 上传超时（秒）
+
+# 扫描健康状态：只有目录遍历成功时才推进扫描心跳，供看门狗识别“进程活着但不扫描”
+_scan_ok = True
+_last_scan_error_log = 0.0
+SCAN_ERROR_LOG_INTERVAL = 60  # 同类扫描错误最多每分钟记录一次，避免刷屏
 
 # ======== 稳定机制 v4.8 新增配置 ========
 FAILED_RETRY_INTERVAL = 1800    # _failed/ 重试间隔（秒）= 30分钟
@@ -925,10 +931,20 @@ def retry_failed_files(watch_dir, conn):
 
 def scan_directory(watch_dir, conn):
     """扫描目录，返回需要处理的发票文件列表"""
+    global _scan_ok
     abs_watch = os.path.abspath(watch_dir)
+    _scan_ok = True
+
+    # 先显式校验监听根目录；os.walk 自身会吞掉根目录无权限的错误
+    try:
+        os.listdir(abs_watch)
+    except OSError as e:
+        _record_scan_error(f"监听目录不可读 {abs_watch}: {e}")
+        return []
+
     found = []
     seen = set()  # 本周期去重: (basename, file_size)
-    for root, dirs, files in os.walk(abs_watch):
+    for root, dirs, files in os.walk(abs_watch, onerror=_record_scan_error):
         # 跳过 _imported、_failed 和隐藏目录
         dirs[:] = [d for d in dirs if not d.startswith("_") and not d.startswith(".")]
         for fname in files:
@@ -1094,6 +1110,29 @@ def write_heartbeat():
         log.warning(f"心跳文件写入失败: {e}")
 
 
+def write_scan_heartbeat():
+    """仅在目录扫描成功后写入，供看门狗检测“进程活着但扫描失效”。"""
+    try:
+        with open(SCAN_HEARTBEAT_FILE, "w", encoding="ascii") as f:
+            f.write(f"{time.time():.0f}\n")
+    except OSError as e:
+        log.warning(f"扫描心跳文件写入失败: {e}")
+
+
+def _record_scan_error(error):
+    """记录目录遍历错误，并将本轮扫描标记为不健康。
+
+    os.walk 默认 onerror=None 会静默忽略权限/IO 错误；这里显式记录，
+    同时阻止扫描心跳推进，让看门狗能够发现“扫描返回空但没有真正读到目录”。
+    """
+    global _scan_ok, _last_scan_error_log
+    _scan_ok = False
+    now = time.time()
+    if now - _last_scan_error_log >= SCAN_ERROR_LOG_INTERVAL:
+        _last_scan_error_log = now
+        log.error(f"⚠ 目录扫描失败: {error}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="ECS 发票自动上传监听脚本 — 检测新发票并上传至 NAS"
@@ -1249,6 +1288,8 @@ def main():
 
     log.info("首次扫描已有文件...")
     files = scan_directory(watch_dir, conn)
+    if _scan_ok:
+        write_scan_heartbeat()
     if files:
         log.info(f"发现 {len(files)} 个待处理文件")
         seen_init = set()
@@ -1307,6 +1348,8 @@ def main():
                 # 注意：此去重集生存周期为一个扫描周期，跨周期由 check_nas_duplicate 处理
                 seen_in_cycle = set()
                 files = scan_directory(watch_dir, conn)
+                if _scan_ok:
+                    write_scan_heartbeat()
 
                 # ======== v4.8：快速路径 — 无文件时心跳检测 NAS ========
                 if not files:
