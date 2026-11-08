@@ -8,6 +8,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MAIN_SCRIPT="${SCRIPT_DIR}/auto_upload_invoices.py"
 PID_FILE="/tmp/auto_upload_invoices.pid"
 LOG_FILE="/tmp/auto_upload_invoices.log"
+SCAN_HEARTBEAT_FILE="/tmp/auto_upload_invoices.scan"
+WATCHDOG_LOG="/tmp/auto_upload_watchdog.log"
 LAUNCH_DOMAIN="gui/$(id -u)"
 UPLOAD_LABEL="com.ecs.auto-upload"
 WATCHDOG_LABEL="com.ecs.auto-upload-watchdog"
@@ -35,6 +37,11 @@ case "${1:-status}" in
         if check_pid >/dev/null; then
             echo -e "${YELLOW}⚠ 已在运行中 (PID: $(cat $PID_FILE))${NC}"
             exit 0
+        fi
+        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1; then
+            echo -e "${YELLOW}⚠ LaunchAgent 已加载，使用 launchctl 启动（避免双实例）${NC}"
+            launchctl kickstart -k "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}"
+            exit $?
         fi
         echo -e "${GREEN}▶ 启动 ECS 发票自动上传...${NC}"
         python3 "$MAIN_SCRIPT" --daemon
@@ -77,15 +84,41 @@ case "${1:-status}" in
             echo "   LaunchAgent: 未加载（执行 auto-on 修复）"
         fi
         if launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" >/dev/null 2>&1; then
-            echo "   看门狗: 已加载"
+            _wd_info=$(launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" 2>/dev/null)
+            _wd_runs=$(printf '%s\n' "$_wd_info" | awk -F' = ' '/runs = / {print $2; exit}')
+            _wd_exit=$(printf '%s\n' "$_wd_info" | awk -F' = ' '/last exit code = / {print $2; exit}')
+            echo "   看门狗: 已加载 (每 5 分钟定时检查, runs=${_wd_runs:-?}, last exit=${_wd_exit:-?})"
         else
             echo "   看门狗: 未加载（执行 auto-on 修复）"
         fi
+        if [ -f "$SCAN_HEARTBEAT_FILE" ]; then
+            _scan_ts=$(stat -f %m "$SCAN_HEARTBEAT_FILE" 2>/dev/null || echo 0)
+            _scan_age=$(( $(date +%s) - _scan_ts ))
+            if [ "$_scan_age" -gt 600 ]; then
+                echo -e "${RED}⚠ 扫描心跳: ${_scan_age}s 未更新（>600s，异常）${NC}"
+            else
+                echo -e "${GREEN}   扫描心跳: ${_scan_age}s 前更新${NC}"
+            fi
+        else
+            echo -e "${RED}⚠ 扫描心跳: 文件不存在${NC}"
+        fi
+        _last_scan_error=$(awk '/ECS 发票自动上传监听/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$LOG_FILE" 2>/dev/null | grep '目录扫描失败' | tail -1)
+        if [ -n "$_last_scan_error" ]; then
+            echo -e "${YELLOW}   本次启动以来扫描错误: $_last_scan_error${NC}"
+        fi
+        if [ -f "$WATCHDOG_LOG" ]; then
+            echo "   看门狗日志: tail -20 $WATCHDOG_LOG"
+        fi
         ;;
     restart)
-        bash "$0" stop
-        sleep 1
-        bash "$0" start
+        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1; then
+            echo -e "${GREEN}▶ 通过 launchctl 重启 ECS 发票自动上传...${NC}"
+            launchctl kickstart -k "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}"
+        else
+            bash "$0" stop
+            sleep 1
+            bash "$0" start
+        fi
         ;;
     watchdog)
         python3 "$SCRIPT_DIR/watchdog.py"
@@ -101,7 +134,13 @@ case "${1:-status}" in
         # 安装 LaunchAgent 实现登录时自启动（监听 + 看门狗）
         PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload.plist"
         WATCHDOG_PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload-watchdog.plist"
-        mkdir -p "$HOME/Library/LaunchAgents"
+        WATCHDOG_INSTALL_DIR="$HOME/Library/Application Support/ECS-AutoUpload"
+        WATCHDOG_INSTALLED="$WATCHDOG_INSTALL_DIR/watchdog.py"
+        mkdir -p "$HOME/Library/LaunchAgents" "$WATCHDOG_INSTALL_DIR"
+        # 看门狗必须放在 Synology Drive 同步目录之外，否则同步锁会导致
+        # launchd 无法读取脚本（历史故障：Operation not permitted）。
+        cp "$SCRIPT_DIR/watchdog.py" "$WATCHDOG_INSTALLED"
+        chmod 755 "$WATCHDOG_INSTALLED"
         cat > "$PLIST_DST" << PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -141,7 +180,7 @@ PLIST_EOF
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/python3</string>
-        <string>${SCRIPT_DIR}/watchdog.py</string>
+        <string>${WATCHDOG_INSTALLED}</string>
     </array>
     <key>StartInterval</key>
     <integer>300</integer>

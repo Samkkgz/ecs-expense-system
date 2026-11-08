@@ -23,8 +23,11 @@ with tempfile.TemporaryDirectory() as tmp:
     module.PID_FILE = os.path.join(tmp, "watchdog.pid")
     module.HEARTBEAT_FILE = os.path.join(tmp, "watchdog.heartbeat")
     module.WATCHDOG_LOG = os.path.join(tmp, "watchdog.log")
+    module.RESTART_STATE_FILE = os.path.join(tmp, "watchdog.restarts")
+    module.RESTART_ALERT_FILE = os.path.join(tmp, "watchdog.alert")
     restarted = []
-    module.restart_watcher = lambda: restarted.append(True)
+    module.restart_watcher = lambda: restarted.append(True) or True
+    module._notify = lambda *args, **kwargs: None
 
     with open(module.PID_FILE, "w", encoding="ascii") as handle:
         handle.write(str(os.getpid()))
@@ -76,4 +79,11 @@ test('control.sh 使用 bootstrap 并校验 LaunchAgent 加载状态', () => {
   );
   assert.match(source, /launchctl bootstrap/);
   assert.match(source, /launchctl print/);
+});
+
+test('watchdog 重启只走 launchctl，不再回退 control.sh 启后台进程', () => {
+  const fs = require('node:fs');
+  const source = fs.readFileSync(watchdogPath, 'utf8');
+  assert.match(source, /launchctl/);
+  assert.doesNotMatch(source, /control\.sh/);
 });

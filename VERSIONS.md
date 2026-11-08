@@ -1,5 +1,35 @@
 # ECS Expense System - Version History
 
+## v4.20.5 (2026-11-09) - 自动上传扫描停滞自愈与看门狗可靠性修复
+
+### 复发与根因
+- 2026-11-09 00:29:11 起，主进程 PID `52418` 仍存活且心跳正常，但每轮扫描均报 `[Errno 1] Operation not permitted: '.../ECS  Expenses'`，发票 `Nov 2026/1478229793.pdf` 滞留。
+- macOS TCC 日志显示同一时刻 `kTCCServiceSystemPolicyAllFiles` 授权为 `0`（拒绝），`kTCCServiceSystemPolicyDocumentsFolder` 为 `1`；长驻 Python 进程缓存了这次拒绝。00:38:24 对 LaunchAgent 执行 `kickstart -k` 后，新进程立即恢复扫描并在 5 秒内完成上传，证明重启可刷新授权。
+- 同一时刻 Synology Drive 日志出现 `FileAddEvent 1478229793.pdf`、`Failed to read file ... Operation timed out` 及 `UnlockAllLocksLocallyForPath ... /Business Related/`。监听目录和项目脚本都位于 Synology Drive 同步根目录 `~/Documents/Business Related/` 内，同步锁会瞬时阻断目录/脚本读取。
+- 看门狗确有两个设计缺陷：① 扫描心跳超时后，若监听目录当前不可读就只告警、永不重启，正好无法从本次缓存拒绝中恢复；② `watchdog.py` 位于同步目录内，00:29:23 launchd 读取脚本时报 `Operation not permitted`，看门狗静默漏跑；00:34 虽运行，但扫描心跳仅 317 秒（小于 600 秒阈值），仍未触发。
+
+### 防复发机制
+- 看门狗扫描停滞时无条件执行受控重启，不再因目录不可读而跳过；重启可刷新长驻进程缓存的 TCC 授权。
+- 看门狗增加 30 分钟最多 5 次的重启节流，超限只发本机通知，避免权限长期异常时反复重启。
+- 看门狗重启只使用 `launchctl kickstart`（失败再 `bootstrap`），不再回退到 `control.sh restart` 另起手工后台进程，避免双实例。
+- 看门狗安装到 `~/Library/Application Support/ECS-AutoUpload/watchdog.py`，移出 Synology Drive 同步目录，避免同步锁导致 launchd 无法读取脚本；`control.sh enable-auto` 每次安装时自动复制并校验。
+- 主进程新增连续扫描失败自愈：目录级扫描连续失败 12 次（约 60 秒）后主动 `exit 75`，由 launchd 以新进程身份重启；15 分钟冷却避免重启风暴，并发送本机通知。
+- 扫描时单文件 `stat` 失败只跳过该文件并下轮重试，不再因同步软件瞬时锁文件中断整轮；上传各阶段持续推进进程心跳，避免大文件被误判假死。
+- `control.sh status` 新增扫描心跳年龄、本次启动以来的扫描错误、看门狗运行次数与最近退出码，便于直接判断看门狗是否有效。
+
+### 生产数据变更登记
+- 数据来源：`Finance/Expenses/ECS  Expenses/Nov 2026/1478229793.pdf`（64,727 字节）。
+- 影响范围：`public.invoices` 新增 `ID 314` 1 行；`storage_path=1/2026/11/1794155908139.pdf`，`file_size=64727`，`invoice_date=2026-11-08`（OCR 识别后更新），`status=approved`，`company_id=1`，`uploaded_by=9467e38b-dc1e-4e89-9d06-c298550a16e5`。
+- 本地文件已移入 `_imported/Nov 2026/1478229793.pdf`；`_failed/` 无待重试发票，监听目录当前无待处理发票。
+- 回滚基线：Git `e267adb`；修改前备份位于 `/private/tmp/ecs-auto-upload-backup-20261109-004513/`。
+
+### 验证
+- `node --test nas/tests/*.test.js`：**27 passed / 0 failed**；`py_compile`、`bash -n`、`plutil -lint`、`git diff --check` 均通过。
+- 真实故障注入：将扫描心跳改旧至 700 秒后执行新版看门狗，日志记录“扫描心跳超时，判定扫描停滞，已执行重启”，主进程 PID 由 `79775` 变为 `80031`，扫描心跳随即恢复；全程仅 1 个上传进程。
+- 生产库核对 `ID 314` 与 Storage 路径、大小一致；看门狗已安装至 Application Support，安装文件与仓库 SHA256 一致。
+- 真实 Chrome 生产实测：页面 `v4.20.2`，发票管理首行为本次记录（Sam.Lu / 2026-11-08 / 中国电信股份有限公司广州分公司 / ¥384.00 / 通讯费 / 已通过），Console 0 error、0 warning。
+- 本次仅更新本机自动上传 helper；NAS 前端与数据库 Schema 未部署变更，生产页面继续保持 `v4.20.2`。
+
 ## v4.20.4 (2026-11-05) - 自动上传扫描假死检测
 
 ### 复发与根因
