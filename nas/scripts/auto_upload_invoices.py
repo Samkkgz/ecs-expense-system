@@ -45,8 +45,11 @@ from urllib.error import URLError, HTTPError
 # ============================================================
 
 DEFAULT_WATCH_DIR = os.path.expanduser(
-    "~/Documents/Business Related/Finance/Expenses/ECS  Expenses"
+    "~/Library/CloudStorage/SynologyDrive-ECSOmni/Finance/Expenses/ECS  Expenses"
 )
+
+# 运行时实际监听目录（main() 会按 --watch 覆盖；move_file 据此计算相对路径）
+WATCH_DIR = DEFAULT_WATCH_DIR
 
 # NAS API 地址（ECS 系统 Nginx 网关）
 # 多地址自动容灾：
@@ -260,7 +263,7 @@ def wait_file_stable(filepath):
 
 def move_file(src, dest_dir):
     """将文件移至目标目录，保留相对路径结构。源文件不存在时静默忽略。"""
-    abs_watch = os.path.abspath(DEFAULT_WATCH_DIR)
+    abs_watch = os.path.abspath(WATCH_DIR)
     rel = os.path.relpath(src, abs_watch)
     dest = os.path.join(dest_dir, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -1237,6 +1240,7 @@ def _reset_scan_failure():
 
 
 def main():
+    global WATCH_DIR
     parser = argparse.ArgumentParser(
         description="ECS 发票自动上传监听脚本 — 检测新发票并上传至 NAS"
     )
@@ -1279,6 +1283,7 @@ def main():
     args = parser.parse_args()
 
     watch_dir = os.path.abspath(os.path.expanduser(args.watch))
+    WATCH_DIR = watch_dir
 
     if not os.path.isdir(watch_dir):
         log.error(f"监听目录不存在: {watch_dir}")
