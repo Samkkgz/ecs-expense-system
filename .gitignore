@@ -42,3 +42,6 @@ validate-*.sh
 
 # Project specific
 明天跑这个.txt
+
+# 本地验证产物（Playwright 截图等），不入库
+output/
