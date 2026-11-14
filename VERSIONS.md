@@ -1,5 +1,38 @@
 # ECS Expense System - Version History
 
+## v4.20.6 (2026-11-14) - 重启后自动上传恢复
+
+### 复发与根因
+- 2026-11-14 12:25 Mac 重启后，`com.ecs.auto-upload` 与 `com.ecs.auto-upload-watchdog` 均未进入当前用户的 launchd 域，上传进程、心跳、扫描心跳和日志全部缺失。
+- plist 文件存在、`plutil -lint` 通过，`launchctl print-disabled` 也显示 enabled；但 macOS Background Task Management 记录两个任务为 `legacy agent`，Disposition 为 `enabled, disallowed, notified`，启动解释器是 `/usr/bin/python3`。
+- 进一步验证发现，即使手动加载，launchd 启动的 CLI Python 仍无法读取 `Library/CloudStorage` 下的监听目录，TCC 日志持续报 `System Policy: Python ... deny(1) file-read-data`。手动启动只能临时生效，无法满足重启后的持续运行。
+
+### 防复发机制
+- 停用被系统拦截的 Python 型 LaunchAgent，改用隐藏的 `ECS Auto Upload.app` 登录项。该 App 在 macOS 中为 `Type: app`，BTM 状态为 `enabled + allowed + notified`。
+- `ECS Auto Upload.app` 已加入“完全磁盘访问权限”，由 App 作为 TCC 责任进程直接托管上传进程；实测 App → `supervise-auto-upload.sh` → `Python.app` 进程树可正常读取 Synology CloudStorage 发票目录。
+- 监管脚本持续检查上传进程、进程心跳和扫描心跳；子进程异常退出后 30 秒内自动重启，心跳超过 300 秒或扫描超过 600 秒时主动终止并重建上传进程。
+- `auto-on` 将主脚本、监管脚本和去重库安装到 `~/Library/Application Support/ECS-AutoUpload/`，全部移出 Synology Drive 同步目录。
+- 主脚本支持 `ECS_UPLOAD_DB_PATH`；首次安装时复制原 `_upload_log.db` 到稳定运行目录，后续仓库脚本与 App 共用该库，避免路径切换造成重复上传。
+- `auto-on` 会清理旧的 `com.ecs.auto-upload`/`com.ecs.auto-upload-watchdog` LaunchAgent，避免旧任务与 App 监管实例并存。
+- 新增启动与监管回归测试，锁定 App 登录项、Full Disk Access Python 路径、双心跳自愈、非同步代码目录和旧 LaunchAgent 清理。
+
+### 验证
+- `node --test nas/tests/*.test.js`：**31 passed / 0 failed**；`bash -n`、`py_compile`、`plutil -lint`、`git diff --check` 均通过。
+- 完整停止 App、监管进程和上传进程后，仅通过登录项 App 重新启动成功：上传 PID `25111`、监管 PID `25108`，扫描心跳在 3 秒内恢复。
+- 手动终止上传子进程后，监管进程自动拉起新进程，PID 由 `25111` 变为 `25325`，扫描心跳持续更新。
+- TCC 验证：最近的监听目录访问无 `System Policy: Python ... deny`；旧 LaunchAgent 已从当前 GUI 域移除。
+- 登录项与 BTM 验证：系统设置登录项包含 `ECS Auto Upload`；BTM 记录 `Type: app / enabled, allowed, notified`。
+- 生产库核对：`ID 315`，`storage_path=1/2026/11/1794641412772.pdf`，`file_size=96118`，`invoice_date=2026-11-01`，`status=draft`，`company_id=1`。
+- 真实 Chrome 生产实测：页面 `v4.20.2`，发票管理筛选“待提交”显示本次记录（Sam.Lu / 2026-11-01 / ¥0.00 / 未分类 / 待提交），Console 0 error、0 warning。
+- 本地文件已移入 `_imported/Nov 2026/`，`_failed/` 与待处理目录均为空。
+
+### 生产数据变更登记
+- 数据来源：`Finance/Expenses/ECS  Expenses/Nov 2026/【飞猪】广州-新加坡 新加坡-墨尔本 墨尔本-新加坡 新加坡-广州   ??100771364291 20-机票款凭证 报销凭证.pdf`（96,118 字节）。
+- 影响范围：`public.invoices` 新增 `ID 315` 1 行；`storage_path=1/2026/11/1794641412772.pdf`，`status=draft`，`company_id=1`，归属账号 `sam.lu@ecsomni.com`。
+- 验证状态：Storage 上传成功、生产库记录存在、本地文件已归档、Chrome 页面可见、Console 无错误。
+- 回滚基线：Git `8e12941bd39fc28a242154e62a044daeab4ef541`；修改前备份位于 `/private/tmp/ecs-auto-upload-backup-20261114-153107/`。
+- 本次只更新本机自动上传 helper，NAS 前端和数据库 Schema 未部署变更，生产页面仍为 `v4.20.2`。
+
 ## v4.20.5 (2026-11-09) - 自动上传扫描停滞自愈与看门狗可靠性修复
 
 ### 复发与根因

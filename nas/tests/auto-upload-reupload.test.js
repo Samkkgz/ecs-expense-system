@@ -50,6 +50,11 @@ module._process_file_inner(
 
 assert calls == ["upload", "insert"], calls
 
+os.environ["ECS_UPLOAD_DB_PATH"] = os.path.join(watch_dir, "custom-upload.db")
+assert module._db_path() == os.path.join(watch_dir, "custom-upload.db")
+del os.environ["ECS_UPLOAD_DB_PATH"]
+assert module._db_path().endswith("_upload_log.db")
+
 pid_file = os.path.join(watch_dir, "watcher.pid")
 module.PID_FILE = pid_file
 with open(pid_file, "w", encoding="ascii") as f:

@@ -164,6 +164,14 @@ log = logging.getLogger("auto_upload_invoices")
 # ============================================================
 
 def _db_path():
+    override = os.environ.get("ECS_UPLOAD_DB_PATH", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    stable_path = os.path.expanduser(
+        "~/Library/Application Support/ECS-AutoUpload/_upload_log.db"
+    )
+    if os.path.exists(stable_path):
+        return stable_path
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "_upload_log.db")
 
 

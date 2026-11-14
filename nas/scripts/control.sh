@@ -10,9 +10,19 @@ PID_FILE="/tmp/auto_upload_invoices.pid"
 LOG_FILE="/tmp/auto_upload_invoices.log"
 SCAN_HEARTBEAT_FILE="/tmp/auto_upload_invoices.scan"
 WATCHDOG_LOG="/tmp/auto_upload_watchdog.log"
+SUPERVISOR_LOG="/tmp/ecs_auto_upload_supervisor.log"
+SUPERVISOR_PID_FILE="/tmp/ecs_auto_upload_supervisor.pid"
+SUPERVISOR_LOCK_DIR="/tmp/ecs_auto_upload_supervisor.lock"
+STOP_FILE="/tmp/ecs_auto_upload.stop"
 LAUNCH_DOMAIN="gui/$(id -u)"
 UPLOAD_LABEL="com.ecs.auto-upload"
 WATCHDOG_LABEL="com.ecs.auto-upload-watchdog"
+INSTALL_DIR="$HOME/Library/Application Support/ECS-AutoUpload"
+UPLOAD_INSTALLED="$INSTALL_DIR/auto_upload_invoices.py"
+UPLOAD_DB="$INSTALL_DIR/_upload_log.db"
+WATCHDOG_INSTALLED="$INSTALL_DIR/watchdog.py"
+LOGIN_ITEM_APP="$HOME/Applications/ECS Auto Upload.app"
+PYTHON_BIN="/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
 
 # 颜色
 GREEN='\033[0;32m'
@@ -32,27 +42,57 @@ check_pid() {
     return 1
 }
 
+check_supervisor() {
+    if [ -f "$SUPERVISOR_PID_FILE" ]; then
+        local pid=$(cat "$SUPERVISOR_PID_FILE")
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "$pid"
+            return 0
+        fi
+        rm -f "$SUPERVISOR_PID_FILE"
+    fi
+    return 1
+}
+
 case "${1:-status}" in
     start)
-        if check_pid >/dev/null; then
-            echo -e "${YELLOW}⚠ 已在运行中 (PID: $(cat $PID_FILE))${NC}"
+        if check_pid >/dev/null && check_supervisor >/dev/null; then
+            echo -e "${YELLOW}⚠ 已在运行中 (上传 PID: $(cat "$PID_FILE"), 监管 PID: $(cat "$SUPERVISOR_PID_FILE"))${NC}"
             exit 0
         fi
-        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1; then
-            echo -e "${YELLOW}⚠ LaunchAgent 已加载，使用 launchctl 启动（避免双实例）${NC}"
-            launchctl kickstart -k "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}"
-            exit $?
+        if [ ! -d "$LOGIN_ITEM_APP" ]; then
+            echo -e "${RED}❌ 登录启动器未安装，请先执行: bash $0 enable-auto${NC}"
+            exit 1
         fi
-        echo -e "${GREEN}▶ 启动 ECS 发票自动上传...${NC}"
-        python3 "$MAIN_SCRIPT" --daemon
-        sleep 1
+        rm -f "$STOP_FILE"
+        rm -rf "$SUPERVISOR_LOCK_DIR"
+        echo -e "${GREEN}▶ 通过 ECS Auto Upload.app 启动自动上传...${NC}"
+        open -gj "$LOGIN_ITEM_APP"
+        for _ in {1..60}; do
+            if check_pid >/dev/null && check_supervisor >/dev/null; then
+                break
+            fi
+            sleep 0.5
+        done
         if check_pid >/dev/null; then
-            echo -e "${GREEN}✅ 已启动 (PID: $(cat $PID_FILE))${NC}"
+            echo -e "${GREEN}✅ 已启动 (上传 PID: $(cat "$PID_FILE"), 监管 PID: $(cat "$SUPERVISOR_PID_FILE" 2>/dev/null || echo '?'))${NC}"
         else
-            echo -e "${RED}❌ 启动失败，请检查日志: tail -20 $LOG_FILE${NC}"
+            echo -e "${RED}❌ 启动失败，请检查: tail -30 $SUPERVISOR_LOG${NC}"
+            exit 1
         fi
         ;;
     stop)
+        touch "$STOP_FILE"
+        _supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null)
+        if [ -n "$_supervisor_pid" ] && kill -0 "$_supervisor_pid" 2>/dev/null; then
+            echo -e "${YELLOW}⏹ 停止监管进程 (PID: $_supervisor_pid)...${NC}"
+            kill -TERM "$_supervisor_pid" 2>/dev/null
+            for _ in {1..20}; do
+                kill -0 "$_supervisor_pid" 2>/dev/null || break
+                sleep 0.25
+            done
+            kill -KILL "$_supervisor_pid" 2>/dev/null || true
+        fi
         _pid=$(cat "$PID_FILE" 2>/dev/null)
         if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
             echo -e "${YELLOW}⏹ 停止 ECS 发票自动上传 (PID: $_pid)...${NC}"
@@ -65,10 +105,13 @@ case "${1:-status}" in
             echo -e "${GREEN}✅ 已停止${NC}"
         else
             rm -f "$PID_FILE"
-            echo -e "${YELLOW}⚠ 未在运行${NC}"
         fi
+        rm -f "$SUPERVISOR_PID_FILE"
+        rm -rf "$SUPERVISOR_LOCK_DIR"
+        echo -e "${GREEN}✅ 已停止${NC}"
         ;;
     status)
+        _supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null)
         _pid=$(cat "$PID_FILE" 2>/dev/null)
         if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
             echo -e "${GREEN}✅ 运行中 (PID: $_pid)${NC}"
@@ -78,18 +121,15 @@ case "${1:-status}" in
             echo -e "${YELLOW}⚠ 未运行${NC}"
             echo "   启动: bash $0 start"
         fi
-        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1; then
-            echo "   LaunchAgent: 已加载"
+        if [ -n "$_supervisor_pid" ] && kill -0 "$_supervisor_pid" 2>/dev/null; then
+            echo "   监管进程: 运行中 (PID: $_supervisor_pid)"
         else
-            echo "   LaunchAgent: 未加载（执行 auto-on 修复）"
+            echo -e "${RED}   监管进程: 未运行${NC}"
         fi
-        if launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" >/dev/null 2>&1; then
-            _wd_info=$(launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" 2>/dev/null)
-            _wd_runs=$(printf '%s\n' "$_wd_info" | awk -F' = ' '/runs = / {print $2; exit}')
-            _wd_exit=$(printf '%s\n' "$_wd_info" | awk -F' = ' '/last exit code = / {print $2; exit}')
-            echo "   看门狗: 已加载 (每 5 分钟定时检查, runs=${_wd_runs:-?}, last exit=${_wd_exit:-?})"
+        if [ -d "$LOGIN_ITEM_APP" ]; then
+            echo "   登录启动器: 已安装"
         else
-            echo "   看门狗: 未加载（执行 auto-on 修复）"
+            echo -e "${RED}   登录启动器: 未安装（执行 auto-on 修复）${NC}"
         fi
         if [ -f "$SCAN_HEARTBEAT_FILE" ]; then
             _scan_ts=$(stat -f %m "$SCAN_HEARTBEAT_FILE" 2>/dev/null || echo 0)
@@ -106,19 +146,12 @@ case "${1:-status}" in
         if [ -n "$_last_scan_error" ]; then
             echo -e "${YELLOW}   本次启动以来扫描错误: $_last_scan_error${NC}"
         fi
-        if [ -f "$WATCHDOG_LOG" ]; then
-            echo "   看门狗日志: tail -20 $WATCHDOG_LOG"
-        fi
+        echo "   监管日志: tail -20 $SUPERVISOR_LOG"
         ;;
     restart)
-        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1; then
-            echo -e "${GREEN}▶ 通过 launchctl 重启 ECS 发票自动上传...${NC}"
-            launchctl kickstart -k "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}"
-        else
-            bash "$0" stop
-            sleep 1
-            bash "$0" start
-        fi
+        bash "$0" stop
+        sleep 1
+        bash "$0" start
         ;;
     watchdog)
         python3 "$SCRIPT_DIR/watchdog.py"
@@ -131,100 +164,57 @@ case "${1:-status}" in
         fi
         ;;
     enable-auto)
-        # 安装 LaunchAgent 实现登录时自启动（监听 + 看门狗）
         PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload.plist"
         WATCHDOG_PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload-watchdog.plist"
-        WATCHDOG_INSTALL_DIR="$HOME/Library/Application Support/ECS-AutoUpload"
-        WATCHDOG_INSTALLED="$WATCHDOG_INSTALL_DIR/watchdog.py"
-        mkdir -p "$HOME/Library/LaunchAgents" "$WATCHDOG_INSTALL_DIR"
+        mkdir -p "$HOME/Library/LaunchAgents" "$INSTALL_DIR"
         # 看门狗必须放在 Synology Drive 同步目录之外，否则同步锁会导致
         # launchd 无法读取脚本（历史故障：Operation not permitted）。
+        cp "$MAIN_SCRIPT" "$UPLOAD_INSTALLED"
+        chmod 755 "$UPLOAD_INSTALLED"
+        if [ ! -f "$UPLOAD_DB" ]; then
+            cp "$SCRIPT_DIR/_upload_log.db" "$UPLOAD_DB"
+        fi
         cp "$SCRIPT_DIR/watchdog.py" "$WATCHDOG_INSTALLED"
         chmod 755 "$WATCHDOG_INSTALLED"
-        cat > "$PLIST_DST" << PLIST_EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.ecs.auto-upload</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/bin/python3</string>
-        <string>${MAIN_SCRIPT}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>ThrottleInterval</key>
-    <integer>30</integer>
-    <key>StandardOutPath</key>
-    <string>${LOG_FILE}</string>
-    <key>StandardErrorPath</key>
-    <string>${LOG_FILE}</string>
-    <key>WorkingDirectory</key>
-    <string>${SCRIPT_DIR}</string>
-</dict>
-</plist>
-PLIST_EOF
-        cat > "$WATCHDOG_PLIST_DST" << WATCHDOG_PLIST_EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.ecs.auto-upload-watchdog</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/bin/python3</string>
-        <string>${WATCHDOG_INSTALLED}</string>
-    </array>
-    <key>StartInterval</key>
-    <integer>300</integer>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>/tmp/auto_upload_watchdog.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/auto_upload_watchdog.log</string>
-</dict>
-</plist>
-WATCHDOG_PLIST_EOF
-        launchctl enable "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" 2>/dev/null || true
-        launchctl enable "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" 2>/dev/null || true
-        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1; then
-            launchctl kickstart -k "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" || exit 1
-        else
-            launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST_DST" || exit 1
+        rm -f "$INSTALL_DIR/run-upload.sh" "$INSTALL_DIR/run-watchdog.sh" "$INSTALL_DIR/bootstrap-auto-upload.sh"
+        touch "$STOP_FILE"
+        _supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null)
+        if [ -n "$_supervisor_pid" ] && kill -0 "$_supervisor_pid" 2>/dev/null; then
+            kill -TERM "$_supervisor_pid" 2>/dev/null
+            sleep 2
         fi
-        for _ in {1..20}; do
-            [ -s "$PID_FILE" ] && break
+        launchctl bootout "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" 2>/dev/null || true
+        launchctl bootout "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" 2>/dev/null || true
+        rm -f "$PLIST_DST" "$WATCHDOG_PLIST_DST" "$SUPERVISOR_PID_FILE"
+        rm -rf "$SUPERVISOR_LOCK_DIR"
+        bash "$SCRIPT_DIR/install-login-item.sh" || exit 1
+        rm -f "$STOP_FILE"
+        open -gj "$LOGIN_ITEM_APP"
+        for _ in {1..60}; do
+            if check_pid >/dev/null && check_supervisor >/dev/null; then
+                break
+            fi
             sleep 0.5
         done
-        if launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" >/dev/null 2>&1; then
-            launchctl kickstart "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" || exit 1
-        else
-            launchctl bootstrap "$LAUNCH_DOMAIN" "$WATCHDOG_PLIST_DST" || exit 1
-        fi
-        if launchctl print "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" >/dev/null 2>&1 \
-            && launchctl print "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" >/dev/null 2>&1; then
-            echo -e "${GREEN}✅ 已设置登录时自启动（监听 + 看门狗均加载成功）${NC}"
+        if check_pid >/dev/null && check_supervisor >/dev/null; then
+            echo -e "${GREEN}✅ 已设置登录时自启动（App 监管 + 上传进程均运行）${NC}"
             echo "   取消: bash $0 disable-auto"
         else
-            echo -e "${RED}❌ LaunchAgent 加载校验失败${NC}"
+            echo -e "${RED}❌ 登录启动器加载校验失败${NC}"
+            tail -30 "$SUPERVISOR_LOG" 2>/dev/null || true
             exit 1
         fi
         ;;
     disable-auto)
+        bash "$0" stop
         PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload.plist"
         WATCHDOG_PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload-watchdog.plist"
         launchctl bootout "${LAUNCH_DOMAIN}/${UPLOAD_LABEL}" 2>/dev/null || true
         launchctl bootout "${LAUNCH_DOMAIN}/${WATCHDOG_LABEL}" 2>/dev/null || true
         rm -f "$PLIST_DST" "$WATCHDOG_PLIST_DST"
-        echo -e "${GREEN}✅ 已取消登录时自启动（含看门狗）${NC}"
+        bash "$SCRIPT_DIR/install-login-item.sh" --remove || exit 1
+        rm -f "$STOP_FILE"
+        echo -e "${GREEN}✅ 已取消登录时自启动（含监管进程）${NC}"
         ;;
     *)
         echo "ECS 发票自动上传 — 控制脚本"

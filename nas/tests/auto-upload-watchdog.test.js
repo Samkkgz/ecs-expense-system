@@ -71,14 +71,15 @@ test('watchdog 超出宽限期后仍会重启异常进程', () => {
   assert.equal(runWatchdogScenario('restart_after_grace'), 'ok');
 });
 
-test('control.sh 使用 bootstrap 并校验 LaunchAgent 加载状态', () => {
+test('control.sh 使用 App 监管并清理旧 LaunchAgent', () => {
   const fs = require('node:fs');
   const source = fs.readFileSync(
     path.resolve(__dirname, '../scripts/control.sh'),
     'utf8'
   );
-  assert.match(source, /launchctl bootstrap/);
-  assert.match(source, /launchctl print/);
+  assert.match(source, /install-login-item\.sh/);
+  assert.match(source, /check_supervisor/);
+  assert.match(source, /launchctl bootout/);
 });
 
 test('watchdog 重启只走 launchctl，不再回退 control.sh 启后台进程', () => {
