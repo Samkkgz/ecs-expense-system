@@ -1,5 +1,43 @@
 # ECS Expense System - Version History
 
+## v4.21.0 (2026-12-26) - 原生菜单栏上传器与最小文件权限
+
+### 根因与方案
+- 旧实现由 AppleScript 包装器启动 shell 和 Python，监听目录位于 Synology Drive 的
+  `~/Library/CloudStorage/`。macOS 的文件 provider 保护使该链路依赖“完全磁盘访问权限”。
+- 新增完全原生的 AppKit 菜单栏 App。App Sandbox 仅开放
+  `files.user-selected.read-write`、`files.bookmarks.app-scope` 和 `network.client`；
+  用户通过系统文件夹选择器授权发票目录，App 用安全范围书签在后续启动恢复访问。
+- 监听、稳定性检测、SHA-256 查重、NAS 多地址容灾、Storage 上传、RPC 插入、
+  `_imported/` 归档、`_failed/` 重试、本地去重库和菜单栏状态全部在 Swift App 内完成；
+  不再启动 AppleScript、shell 或外部 Python，也不申请完全磁盘访问、自动化或辅助功能。
+- 使用 `SMAppService.mainApp` 管理登录启动；使用进程锁避免重复实例。
+- 服务凭据改存 macOS 钥匙串，App 创建并信任自己的最终二进制；旧 Python 自动上传脚本
+  不再内嵌明文 `service_role` JWT。NAS 容器的既有服务配置保持不动。
+
+### 迁移与防回归
+- `nas/scripts/control.sh` 识别原生 App 后转为管理原生 App；旧版 `auto-on` 和
+  `install-login-item.sh` 不能重新安装依赖完全磁盘访问的 AppleScript 上传器。
+- 安装时归档旧 App、脚本、去重库和 LaunchAgent 到
+  `~/Library/Application Support/ECS-AutoUpload-backups/`，再清理旧式 ECS 登录项。
+- 安装器定向重置旧 bundle `com.ecs.auto-upload-bootstrap` 的隐私授权，并确认 BTM
+  只保留 `com.ecsomni.auto-upload` 的 `app + sandboxed + enabled/allowed/notified` 条目。
+- 新增原生测试：本地回环模拟 ECS 服务验证连接探测、20 位发票号查重、文件稳定、
+  Storage 上传、RPC 插入、归档和重复件不再上传；静态测试锁定 entitlements、
+  安全范围书签、无全盘权限和旧入口防回归。
+
+### 验证
+- `bash macos/auto-upload/run-tests.sh`：通过，输出 `native auto-upload tests passed`。
+- `node --test nas/tests/*.test.js`：完整回归通过（含新增原生权限与迁移测试）。
+- 已安装 App 的代码签名有效；entitlements 仅含 App Sandbox、用户选择目录读写、
+  应用范围书签和网络客户端。
+- 本机迁移后仅保留 1 个 `ECSAutoUpload` 进程，旧 Python/监管进程为 0，
+  `/tmp` 之外的旧 LaunchAgent 已移除；状态心跳为 `phase=idle`，监听目录为
+  `SynologyDrive-ECSOmni/Finance/Expenses/ECS  Expenses`。
+- macOS 登录项列表与 BTM 均只显示 1 条沙盒版 `ECS Auto Upload`。
+- 本次为 Mac 端 helper 迁移，不修改 NAS 前端、数据库 Schema、容器或生产版本；
+  NAS 页面仍为 v4.20.2。
+
 ## v4.20.6 (2026-11-14) - 重启后自动上传恢复
 
 ### 复发与根因

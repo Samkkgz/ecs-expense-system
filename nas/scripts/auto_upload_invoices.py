@@ -81,13 +81,9 @@ NAS_HOST = NAS_HOSTS[0]
 STORAGE_API = f"{NAS_HOST}/storage/v1/object/invoices"
 REST_API = f"{NAS_HOST}/rest/v1/rpc/insert_invoice"
 
-# 认证凭据 — 复用 docker-compose.yml 中已有的 SERVICE_KEY（service_role JWT）
-# 已在 OCR 容器中使用，不改动现有任何配置
-SERVICE_KEY = (
-    "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9"
-    ".eyJyb2xlIjoic2VydmljZV9yb2xlIiwiaXNzIjoic3VwYWJhc2UiLCJpYXQiOjE3ODE0MjU0NzAsImV4cCI6MjA5Njc4NTQ3MH0"
-    ".6G3AYHeOucFMTIPnsFn4558OBy9x4mbD3_dT0VBGHJs"
-)
+# 原生菜单栏 App 已接管自动上传，并把凭据保存到 macOS 钥匙串。
+# 旧脚本仅保留为兼容入口，运行时必须通过环境变量显式注入，不再在仓库保存明文密钥。
+SERVICE_KEY = os.environ.get("ECS_SERVICE_KEY", "").strip()
 
 # v4.16：发票自动上传归属到超级管理员 sam.lu@ecsomni.com 名下的“逸创网络”公司(1)
 UPLOAD_USER_EMAIL = os.environ.get("ECS_UPLOAD_USER_EMAIL", "sam.lu@ecsomni.com")

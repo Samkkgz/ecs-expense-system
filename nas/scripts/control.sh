@@ -23,6 +23,7 @@ UPLOAD_DB="$INSTALL_DIR/_upload_log.db"
 WATCHDOG_INSTALLED="$INSTALL_DIR/watchdog.py"
 LOGIN_ITEM_APP="$HOME/Applications/ECS Auto Upload.app"
 PYTHON_BIN="/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+NATIVE_APP_LOG="$HOME/Library/Containers/com.ecsomni.auto-upload/Data/Library/Application Support/ECS Auto Upload/auto-upload.log"
 
 # 颜色
 GREEN='\033[0;32m'
@@ -54,8 +55,19 @@ check_supervisor() {
     return 1
 }
 
+is_native_app() {
+    [ -f "$LOGIN_ITEM_APP/Contents/Info.plist" ] && \
+        /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+            "$LOGIN_ITEM_APP/Contents/Info.plist" 2>/dev/null | grep -qx 'com.ecsomni.auto-upload'
+}
+
 case "${1:-status}" in
     start)
+        if is_native_app; then
+            open -gj "$LOGIN_ITEM_APP"
+            echo -e "${GREEN}✅ 已启动原生菜单栏 App${NC}"
+            exit 0
+        fi
         if check_pid >/dev/null && check_supervisor >/dev/null; then
             echo -e "${YELLOW}⚠ 已在运行中 (上传 PID: $(cat "$PID_FILE"), 监管 PID: $(cat "$SUPERVISOR_PID_FILE"))${NC}"
             exit 0
@@ -82,6 +94,11 @@ case "${1:-status}" in
         fi
         ;;
     stop)
+        if is_native_app; then
+            pkill -TERM -x ECSAutoUpload 2>/dev/null || true
+            echo -e "${GREEN}✅ 已退出原生菜单栏 App${NC}"
+            exit 0
+        fi
         touch "$STOP_FILE"
         _supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null)
         if [ -n "$_supervisor_pid" ] && kill -0 "$_supervisor_pid" 2>/dev/null; then
@@ -111,6 +128,17 @@ case "${1:-status}" in
         echo -e "${GREEN}✅ 已停止${NC}"
         ;;
     status)
+        if is_native_app; then
+            if pgrep -x ECSAutoUpload >/dev/null; then
+                echo -e "${GREEN}✅ 原生菜单栏 App 运行中 (PID: $(pgrep -x ECSAutoUpload | head -1))${NC}"
+            else
+                echo -e "${YELLOW}⚠ 原生菜单栏 App 未运行${NC}"
+            fi
+            echo "   权限模式: 用户选择的发票文件夹 + App Sandbox（不需要完全磁盘访问）"
+            echo "   日志: $NATIVE_APP_LOG"
+            echo "   控制: 点击菜单栏 ECS Auto Upload 图标"
+            exit 0
+        fi
         _supervisor_pid=$(cat "$SUPERVISOR_PID_FILE" 2>/dev/null)
         _pid=$(cat "$PID_FILE" 2>/dev/null)
         if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
@@ -157,6 +185,14 @@ case "${1:-status}" in
         python3 "$SCRIPT_DIR/watchdog.py"
         ;;
     log)
+        if is_native_app; then
+            if [ -f "$NATIVE_APP_LOG" ]; then
+                tail -f "$NATIVE_APP_LOG"
+            else
+                echo -e "${YELLOW}⚠ 原生 App 日志尚不存在${NC}"
+            fi
+            exit 0
+        fi
         if [ -f "$LOG_FILE" ]; then
             tail -f "$LOG_FILE"
         else
@@ -164,6 +200,11 @@ case "${1:-status}" in
         fi
         ;;
     enable-auto)
+        if is_native_app; then
+            open -gj "$LOGIN_ITEM_APP"
+            echo -e "${GREEN}原生 App 已管理登录启动：${NC}打开菜单栏图标，确认勾选“登录时自动启动”。"
+            exit 0
+        fi
         PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload.plist"
         WATCHDOG_PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload-watchdog.plist"
         mkdir -p "$HOME/Library/LaunchAgents" "$INSTALL_DIR"
@@ -206,6 +247,10 @@ case "${1:-status}" in
         fi
         ;;
     disable-auto)
+        if is_native_app; then
+            echo -e "${YELLOW}请在菜单栏 ECS Auto Upload 菜单中取消勾选“登录时自动启动”。${NC}"
+            exit 1
+        fi
         bash "$0" stop
         PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload.plist"
         WATCHDOG_PLIST_DST="$HOME/Library/LaunchAgents/com.ecs.auto-upload-watchdog.plist"

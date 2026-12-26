@@ -9,6 +9,13 @@ SUPERVISOR_SCRIPT="$INSTALL_DIR/supervise-auto-upload.sh"
 APP_PATH="$HOME/Applications/ECS Auto Upload.app"
 LOGIN_ITEM_NAME="ECS Auto Upload"
 
+if [ -f "$APP_PATH/Contents/Info.plist" ] && \
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Contents/Info.plist" 2>/dev/null | \
+        grep -qx 'com.ecsomni.auto-upload'; then
+    echo "拒绝安装旧版权限模型：当前为原生沙盒 App，请在菜单栏管理登录启动。" >&2
+    exit 1
+fi
+
 if [ "${1:-}" = "--remove" ]; then
     cat > /tmp/ecs-remove-login-item.applescript << 'APPLESCRIPT'
 on run argv
