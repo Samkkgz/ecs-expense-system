@@ -42,3 +42,14 @@ validate-*.sh
 
 # Project specific
 明天跑这个.txt
+
+# Local verification and generated artifacts
+output/
+.playwright-cli/
+.taste-skill/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.tar.gz

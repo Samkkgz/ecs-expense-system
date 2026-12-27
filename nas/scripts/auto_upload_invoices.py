@@ -25,6 +25,7 @@ import re
 import time
 import hashlib
 import sqlite3
+import stat
 import logging
 import argparse
 import atexit
@@ -44,14 +45,18 @@ from urllib.error import URLError, HTTPError
 # ============================================================
 
 DEFAULT_WATCH_DIR = os.path.expanduser(
-    "~/Documents/Business Related/Finance/Expenses/ECS  Expenses"
+    "~/Library/CloudStorage/SynologyDrive-ECSOmni/Finance/Expenses/ECS  Expenses"
 )
+
+# 运行时实际监听目录（main() 会按 --watch 覆盖；move_file 据此计算相对路径）
+WATCH_DIR = DEFAULT_WATCH_DIR
 
 # NAS API 地址（ECS 系统 Nginx 网关）
 # 多地址自动容灾：
 #   1. 显式设置环境变量 ECS_NAS_HOST 时，只使用该地址（兼容旧行为）
 #   2. 未设置时依次探测：局域网直连（192.168.3.150，同网段最快最稳）
 #      → Tailscale 内网（100.105.75.56，外出/跨网段时可用）
+#      → 公网入口（前两条链路均不可达时兜底）
 # 当前地址不可达会自动切换到下一个可用地址；恢复后优先回切局域网。
 _explicit_nas_host = os.environ.get("ECS_NAS_HOST", "").strip().rstrip("/")
 if _explicit_nas_host:
@@ -60,6 +65,7 @@ else:
     NAS_HOSTS = [
         "http://192.168.3.150:18000",
         "http://100.105.75.56:18000",
+        "https://expense.bsctradingpty.top:9443",
     ]
 
 
@@ -75,13 +81,9 @@ NAS_HOST = NAS_HOSTS[0]
 STORAGE_API = f"{NAS_HOST}/storage/v1/object/invoices"
 REST_API = f"{NAS_HOST}/rest/v1/rpc/insert_invoice"
 
-# 认证凭据 — 复用 docker-compose.yml 中已有的 SERVICE_KEY（service_role JWT）
-# 已在 OCR 容器中使用，不改动现有任何配置
-SERVICE_KEY = (
-    "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9"
-    ".eyJyb2xlIjoic2VydmljZV9yb2xlIiwiaXNzIjoic3VwYWJhc2UiLCJpYXQiOjE3ODE0MjU0NzAsImV4cCI6MjA5Njc4NTQ3MH0"
-    ".6G3AYHeOucFMTIPnsFn4558OBy9x4mbD3_dT0VBGHJs"
-)
+# 原生菜单栏 App 已接管自动上传，并把凭据保存到 macOS 钥匙串。
+# 旧脚本仅保留为兼容入口，运行时必须通过环境变量显式注入，不再在仓库保存明文密钥。
+SERVICE_KEY = os.environ.get("ECS_SERVICE_KEY", "").strip()
 
 # v4.16：发票自动上传归属到超级管理员 sam.lu@ecsomni.com 名下的“逸创网络”公司(1)
 UPLOAD_USER_EMAIL = os.environ.get("ECS_UPLOAD_USER_EMAIL", "sam.lu@ecsomni.com")
@@ -101,11 +103,27 @@ def _headers(extra=None):
 PID_FILE = "/tmp/auto_upload_invoices.pid"
 LOG_FILE = "/tmp/auto_upload_invoices.log"
 HEARTBEAT_FILE = "/tmp/auto_upload_invoices.heartbeat"
+SCAN_HEARTBEAT_FILE = "/tmp/auto_upload_invoices.scan"
 HEARTBEAT_INTERVAL = 300        # 心跳日志间隔（秒）
 SCAN_INTERVAL = 5            # 扫描间隔（秒）
 STABLE_INTERVAL = 1.0        # 文件稳定性检测间隔
 STABLE_COUNT = 3             # 连续稳定才算写完
 UPLOAD_TIMEOUT = 120         # 上传超时（秒）
+
+# 扫描健康状态：只有目录遍历成功时才推进扫描心跳，供看门狗识别“进程活着但不扫描”
+_scan_ok = True
+_last_scan_error_log = 0.0
+_last_file_error_log = 0.0
+SCAN_ERROR_LOG_INTERVAL = 60  # 同类扫描错误最多每分钟记录一次，避免刷屏
+
+# 连续扫描失败自愈：长驻进程可能缓存 macOS 文件访问拒绝（TCC），
+# 达到阈值后主动退出，交给 launchd 以新进程身份重新申请/刷新授权。
+SCAN_FAIL_THRESHOLD = int(os.environ.get("ECS_SCAN_FAIL_THRESHOLD", "12"))
+SELF_RESTART_STATE_FILE = "/tmp/auto_upload_invoices.self_restart"
+SELF_RESTART_COOLDOWN = int(os.environ.get("ECS_SELF_RESTART_COOLDOWN", "900"))
+SELF_RESTART_ALERT_INTERVAL = 3600
+_consecutive_scan_failures = 0
+_last_self_restart_alert = 0.0
 
 # ======== 稳定机制 v4.8 新增配置 ========
 FAILED_RETRY_INTERVAL = 1800    # _failed/ 重试间隔（秒）= 30分钟
@@ -142,6 +160,14 @@ log = logging.getLogger("auto_upload_invoices")
 # ============================================================
 
 def _db_path():
+    override = os.environ.get("ECS_UPLOAD_DB_PATH", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    stable_path = os.path.expanduser(
+        "~/Library/Application Support/ECS-AutoUpload/_upload_log.db"
+    )
+    if os.path.exists(stable_path):
+        return stable_path
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "_upload_log.db")
 
 
@@ -222,6 +248,8 @@ def wait_file_stable(filepath):
     last_size = -1
     stable_checks = 0
     for _ in range(30):
+        # 等待稳定期间也推进进程心跳，避免大文件被看门狗误判为假死
+        write_heartbeat()
         try:
             cur_size = os.path.getsize(filepath)
         except OSError:
@@ -239,7 +267,7 @@ def wait_file_stable(filepath):
 
 def move_file(src, dest_dir):
     """将文件移至目标目录，保留相对路径结构。源文件不存在时静默忽略。"""
-    abs_watch = os.path.abspath(DEFAULT_WATCH_DIR)
+    abs_watch = os.path.abspath(WATCH_DIR)
     rel = os.path.relpath(src, abs_watch)
     dest = os.path.join(dest_dir, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -646,6 +674,7 @@ def process_file(filepath, conn):
 
 def _process_file_inner(filepath, conn, abs_watch, rel_path):
     """process_file 的内部实现，由 process_file 包装处理锁后调用"""
+    write_heartbeat()
     file_size = os.path.getsize(filepath)
     modified_at = os.path.getmtime(filepath)
 
@@ -695,11 +724,6 @@ def _process_file_inner(filepath, conn, abs_watch, rel_path):
             upsert_record(conn, rel_path, file_hash, file_size, modified_at)
             # 继续执行上传流程
 
-    if record is not None and record[0] == file_hash:
-        log.debug(f"⏭ 跳过（内容未变）: {rel_path}")
-        upsert_record(conn, rel_path, file_hash, file_size, modified_at)
-        return
-
     filename = os.path.basename(filepath)
 
     # 查重：查询 NAS 数据库是否已有相同文件
@@ -724,7 +748,9 @@ def _process_file_inner(filepath, conn, abs_watch, rel_path):
     log.info(f"   日期: {invoice_date}")
 
     # 第1步：上传文件到 Storage
+    write_heartbeat()
     success, result = nas_upload_file(filepath, storage_path)
+    write_heartbeat()
     if not success:
         log.error(f"❌ Storage 上传失败: {rel_path} → {result}")
         dest = move_file(filepath, os.path.join(abs_watch, "_failed"))
@@ -747,9 +773,11 @@ def _process_file_inner(filepath, conn, abs_watch, rel_path):
     
     # 第3步：插入数据库记录
     log.debug(f"[RPC] 调用 insert_invoice: {storage_path}, {filename}, {file_size}")
+    write_heartbeat()
     ok, rpc_result = nas_insert_invoice(
         storage_path, filename, file_size, invoice_date
     )
+    write_heartbeat()
     if not ok:
         log.error(f"❌ 数据库写入失败: {rel_path} → {rpc_result}")
         dest = move_file(filepath, os.path.join(abs_watch, "_failed"))
@@ -928,22 +956,38 @@ def retry_failed_files(watch_dir, conn):
 
 def scan_directory(watch_dir, conn):
     """扫描目录，返回需要处理的发票文件列表"""
+    global _scan_ok
     abs_watch = os.path.abspath(watch_dir)
+    _scan_ok = True
+
+    # 先显式校验监听根目录；os.walk 自身会吞掉根目录无权限的错误
+    try:
+        os.listdir(abs_watch)
+    except OSError as e:
+        _record_scan_error(f"监听目录不可读 {abs_watch}: {e}")
+        _register_scan_failure()
+        return []
+
     found = []
     seen = set()  # 本周期去重: (basename, file_size)
-    for root, dirs, files in os.walk(abs_watch):
+    for root, dirs, files in os.walk(abs_watch, onerror=_record_scan_error):
         # 跳过 _imported、_failed 和隐藏目录
         dirs[:] = [d for d in dirs if not d.startswith("_") and not d.startswith(".")]
         for fname in files:
             if not is_supported_file(fname):
                 continue
             fpath = os.path.join(root, fname)
-            if not os.path.isfile(fpath):
+            try:
+                file_stat = os.stat(fpath)
+            except OSError as e:
+                _log_file_access_error(fpath, e)
+                continue
+            if not stat.S_ISREG(file_stat.st_mode):
                 continue
 
             rel_path = os.path.relpath(fpath, abs_watch)
-            file_size = os.path.getsize(fpath)
-            modified_at = os.path.getmtime(fpath)
+            file_size = file_stat.st_size
+            modified_at = file_stat.st_mtime
 
             # 快速预检
             record = get_record(conn, rel_path)
@@ -971,8 +1015,13 @@ def scan_directory(watch_dir, conn):
 
             found.append(fpath)
 
-    # 按修改时间排序，旧文件优先上传
-    found.sort(key=lambda p: os.path.getmtime(p))
+    if not _scan_ok:
+        _register_scan_failure()
+    else:
+        _reset_scan_failure()
+
+    # 按修改时间排序，旧文件优先上传（文件可能刚被移走，取不到时间按 0 处理）
+    found.sort(key=_safe_mtime)
     return found
 
 
@@ -1064,7 +1113,12 @@ def reupload_from_imported(watch_dir, conn):
 # ============================================================
 
 def cleanup():
-    if os.path.exists(PID_FILE):
+    try:
+        with open(PID_FILE, encoding="ascii") as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return
+    if pid == os.getpid():
         os.remove(PID_FILE)
 
 
@@ -1092,7 +1146,105 @@ def write_heartbeat():
         log.warning(f"心跳文件写入失败: {e}")
 
 
+def write_scan_heartbeat():
+    """仅在目录扫描成功后写入，供看门狗检测“进程活着但扫描失效”。"""
+    try:
+        with open(SCAN_HEARTBEAT_FILE, "w", encoding="ascii") as f:
+            f.write(f"{time.time():.0f}\n")
+    except OSError as e:
+        log.warning(f"扫描心跳文件写入失败: {e}")
+
+
+def _record_scan_error(error):
+    """记录目录遍历错误，并将本轮扫描标记为不健康。
+
+    os.walk 默认 onerror=None 会静默忽略权限/IO 错误；这里显式记录，
+    同时阻止扫描心跳推进，让看门狗能够发现“扫描返回空但没有真正读到目录”。
+    """
+    global _scan_ok, _last_scan_error_log
+    _scan_ok = False
+    now = time.time()
+    if now - _last_scan_error_log >= SCAN_ERROR_LOG_INTERVAL:
+        _last_scan_error_log = now
+        log.error(f"⚠ 目录扫描失败: {error}")
+
+
+def _log_file_access_error(filepath, error):
+    """单个文件被同步软件锁定/不可读时记录一次，跳过本轮而不是中断整轮扫描。"""
+    global _last_file_error_log
+    now = time.time()
+    if now - _last_file_error_log >= SCAN_ERROR_LOG_INTERVAL:
+        _last_file_error_log = now
+        log.warning(f"⚠ 文件暂时不可读（下轮重试）: {filepath} → {error}")
+
+
+def _safe_mtime(filepath):
+    try:
+        return os.path.getmtime(filepath)
+    except OSError:
+        return 0.0
+
+
+def _self_restart_allowed(now):
+    try:
+        with open(SELF_RESTART_STATE_FILE, encoding="ascii") as f:
+            last = float(f.read().strip())
+    except (OSError, ValueError):
+        return True
+    return now - last >= SELF_RESTART_COOLDOWN
+
+
+def _mark_self_restart(now):
+    try:
+        with open(SELF_RESTART_STATE_FILE, "w", encoding="ascii") as f:
+            f.write(f"{now:.0f}\n")
+    except OSError as e:
+        log.warning(f"自重启状态写入失败: {e}")
+
+
+def _register_scan_failure():
+    """连续扫描失败达到阈值后自重启，刷新 macOS 文件访问授权。
+
+    仅目录级失败会计入（根目录 listdir/子目录 walk 错误）；单个文件被
+    同步软件短暂锁定时只跳过该文件，不触发重启。
+    """
+    global _consecutive_scan_failures, _last_self_restart_alert
+    _consecutive_scan_failures += 1
+    if _consecutive_scan_failures < SCAN_FAIL_THRESHOLD:
+        return
+
+    now = time.time()
+    if _self_restart_allowed(now):
+        log.error(
+            f"连续 {_consecutive_scan_failures} 次目录扫描失败，"
+            "主动退出以触发 launchd 重新拉起（刷新 macOS 文件访问授权）"
+        )
+        _notify_user(
+            "ECS 发票自动上传",
+            "监听目录连续无法读取，已自动重启上传进程",
+        )
+        _mark_self_restart(now)
+        sys.exit(75)
+
+    if now - _last_self_restart_alert >= SELF_RESTART_ALERT_INTERVAL:
+        _last_self_restart_alert = now
+        log.error(
+            "目录扫描持续失败，且自重启仍在冷却期；请检查 macOS "
+            "“系统设置 → 隐私与安全性 → 完全磁盘访问权限”"
+        )
+        _notify_user(
+            "ECS 发票自动上传",
+            "目录扫描持续失败，请检查 macOS 完全磁盘访问权限",
+        )
+
+
+def _reset_scan_failure():
+    global _consecutive_scan_failures
+    _consecutive_scan_failures = 0
+
+
 def main():
+    global WATCH_DIR
     parser = argparse.ArgumentParser(
         description="ECS 发票自动上传监听脚本 — 检测新发票并上传至 NAS"
     )
@@ -1135,6 +1287,7 @@ def main():
     args = parser.parse_args()
 
     watch_dir = os.path.abspath(os.path.expanduser(args.watch))
+    WATCH_DIR = watch_dir
 
     if not os.path.isdir(watch_dir):
         log.error(f"监听目录不存在: {watch_dir}")
@@ -1247,6 +1400,8 @@ def main():
 
     log.info("首次扫描已有文件...")
     files = scan_directory(watch_dir, conn)
+    if _scan_ok:
+        write_scan_heartbeat()
     if files:
         log.info(f"发现 {len(files)} 个待处理文件")
         seen_init = set()
@@ -1261,7 +1416,9 @@ def main():
                 upsert_record(conn, rel, fhash, fsize, os.path.getmtime(fpath))
                 continue
             seen_init.add(cycle_key)
+            write_heartbeat()
             process_file(fpath, conn)
+            write_heartbeat()
     else:
         log.info("无待处理文件，进入监听循环")
 
@@ -1305,6 +1462,8 @@ def main():
                 # 注意：此去重集生存周期为一个扫描周期，跨周期由 check_nas_duplicate 处理
                 seen_in_cycle = set()
                 files = scan_directory(watch_dir, conn)
+                if _scan_ok:
+                    write_scan_heartbeat()
 
                 # ======== v4.8：快速路径 — 无文件时心跳检测 NAS ========
                 if not files:
@@ -1325,11 +1484,14 @@ def main():
                         continue
                     seen_in_cycle.add(cycle_key)
                     try:
+                        write_heartbeat()
                         process_file(fpath, conn)
                     except Exception as e:
                         log.error(f"⚠ 处理文件异常: {os.path.relpath(fpath, os.path.abspath(watch_dir))} → {e}")
                         import traceback
                         log.error(traceback.format_exc())
+                    finally:
+                        write_heartbeat()
             except Exception as e:
                 log.error(f"⚠ 扫描循环异常: {e}")
                 import traceback

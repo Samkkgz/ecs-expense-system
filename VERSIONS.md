@@ -1,5 +1,210 @@
 # ECS Expense System - Version History
 
+## v4.22.0 / Cloud v4.8.0 (2026-12-27) - 品牌 Logo 与专业财务界面升级
+
+### 改动范围
+- 使用用户提供的 E-Create Expense Reimbursement System Logo，裁切透明留白并生成内嵌 WebP，接入登录页、桌面导航栏和移动端顶栏；更新品牌色 favicon。
+- NAS 与 Cloud 前端统一为暖灰蓝财务工作台：登录页改为品牌陈述与单一登录任务的双栏布局，主导航改为浅色开敞式侧栏，KPI 合并为单卡分隔条。
+- 统一页面标题、筛选器、表格、状态标签、图表、弹窗与 Toast 的字体层级、间距、边框、控件高度和焦点态；移除渐变、紫色通用模板、重阴影及界面表情符号。
+- NAS 与 Cloud 图表改为铜色主数据色与中性辅助色；移动端图表使用缩写刻度、隔月标签和换行图例，消除 390px 下的刻度与图例重叠。
+- NAS 发票列表在 640px 以下转为网格信息卡，完整保留选择、提交人、发票号、日期、商家、金额、类目、状态与操作；金额、日期和发票号在各断点右对齐并使用等宽数字。
+- NAS 移动端导航改为 64px 顶栏 Logo + 可开合抽屉，支持遮罩、Esc 和路由切换自动关闭；修复原侧栏内重复的 `noCompanyPage` 节点。
+
+### 兼容性与范围
+- 不修改 Supabase / PostgREST / Storage 接口、数据库 Schema、权限、审批流、上传、OCR、导出或报表计算口径。
+- 不新增运行时依赖，不修改 Nginx、Docker Compose 或容器配置；Logo 内嵌以避免 NAS 仅挂载 `index.html` 时出现额外静态资源 404。
+- NAS 版本递增为 `v4.22.0`；Cloud 版本递增为 `v4.8.0`。本次无生产数据导入或数据修正。
+
+### 验证
+- 本机改版前全量文件备份：`/private/tmp/ecs-expense-ui-backup-20261227-204513/ecs-expanse-system-before-ui.tar.gz`。
+- 设计检查 `lint.mjs --app`：NAS 与 Cloud 均 0 FAIL（仅保留既有日期补零和浮层阴影提示）。
+- 真实 Chrome 检查 `inspect.mjs --app`：NAS/Cloud 登录页、登录后仪表盘、NAS 发票列表在 1440×768/768×1024/390×844 均 0 FAIL；最终登录页与仪表盘 0 WARN。
+- 全量 `node --test nas/tests/*.test.js`：**40 passed / 0 failed**；NAS 与 Cloud 内联 JavaScript 语法检查通过。
+- NAS 生产部署：已同步 `/volume1/docker/ecs-expense/index.html` 并重启 `ecs-gateway` 重新挂载单文件；宿主与容器内版本均为 `v4.22.0`，SHA256 `1495802f34e78f8b51020c12637e54acc0d5ab9a763151ae5467616791ea6689` 与本地一致。
+- NAS 生产回滚基线：`/volume1/CodexBackup/ecs-expense/pre-v4.22.0-20261227-205603`，含 `index.html`、`nginx.conf`、`docker-compose.yml`、`postgres.dump` 与 `SHA256SUMS`；其中 PostgreSQL 快照 640,925 字节。
+- 生产 Chrome 实测入口 `https://expense.bsctradingpty.top:9443/`：页面首行 `v4.22.0`，1440/768/390 三断点 0 FAIL、0 WARN；`ecs-gateway` 运行中且本次重启后 `RestartCount=0`。
+- Chrome 390px 移动交互实测：点击顶栏菜单按钮后 `mobile-open=true`、遮罩可见、`aria-expanded=true`；点击遮罩后抽屉关闭、状态恢复为 `aria-expanded=false`。
+- Cloud `v4.8.0` 仅完成本地代码与 Chrome 验证；当前目录无 Git 仓库/远端，Cloud 版本**未上线**。
+- Git 状态：已接入 `Samkkgz/ecs-expense-system` 的远端 `main` 历史，并将当前代码、测试与文档纳入 Git 备份提交。
+
+## v4.21.0 (2026-12-26) - 原生菜单栏上传器与最小文件权限
+
+### 根因与方案
+- 旧实现由 AppleScript 包装器启动 shell 和 Python，监听目录位于 Synology Drive 的
+  `~/Library/CloudStorage/`。macOS 的文件 provider 保护使该链路依赖“完全磁盘访问权限”。
+- 新增完全原生的 AppKit 菜单栏 App。App Sandbox 仅开放
+  `files.user-selected.read-write`、`files.bookmarks.app-scope` 和 `network.client`；
+  用户通过系统文件夹选择器授权发票目录，App 用安全范围书签在后续启动恢复访问。
+- 监听、稳定性检测、SHA-256 查重、NAS 多地址容灾、Storage 上传、RPC 插入、
+  `_imported/` 归档、`_failed/` 重试、本地去重库和菜单栏状态全部在 Swift App 内完成；
+  不再启动 AppleScript、shell 或外部 Python，也不申请完全磁盘访问、自动化或辅助功能。
+- 使用 `SMAppService.mainApp` 管理登录启动；使用进程锁避免重复实例。
+- 服务凭据改存 macOS 钥匙串，App 创建并信任自己的最终二进制；旧 Python 自动上传脚本
+  不再内嵌明文 `service_role` JWT。NAS 容器的既有服务配置保持不动。
+
+### 迁移与防回归
+- `nas/scripts/control.sh` 识别原生 App 后转为管理原生 App；旧版 `auto-on` 和
+  `install-login-item.sh` 不能重新安装依赖完全磁盘访问的 AppleScript 上传器。
+- 安装时归档旧 App、脚本、去重库和 LaunchAgent 到
+  `~/Library/Application Support/ECS-AutoUpload-backups/`，再清理旧式 ECS 登录项。
+- 安装器定向重置旧 bundle `com.ecs.auto-upload-bootstrap` 的隐私授权，并确认 BTM
+  只保留 `com.ecsomni.auto-upload` 的 `app + sandboxed + enabled/allowed/notified` 条目。
+- 新增原生测试：本地回环模拟 ECS 服务验证连接探测、20 位发票号查重、文件稳定、
+  Storage 上传、RPC 插入、归档和重复件不再上传；静态测试锁定 entitlements、
+  安全范围书签、无全盘权限和旧入口防回归。
+
+### 验证
+- `bash macos/auto-upload/run-tests.sh`：通过，输出 `native auto-upload tests passed`。
+- `node --test nas/tests/*.test.js`：完整回归通过（含新增原生权限与迁移测试）。
+- 已安装 App 的代码签名有效；entitlements 仅含 App Sandbox、用户选择目录读写、
+  应用范围书签和网络客户端。
+- 本机迁移后仅保留 1 个 `ECSAutoUpload` 进程，旧 Python/监管进程为 0，
+  `/tmp` 之外的旧 LaunchAgent 已移除；状态心跳为 `phase=idle`，监听目录为
+  `SynologyDrive-ECSOmni/Finance/Expenses/ECS  Expenses`。
+- macOS 登录项列表与 BTM 均只显示 1 条沙盒版 `ECS Auto Upload`。
+- 本次为 Mac 端 helper 迁移，不修改 NAS 前端、数据库 Schema、容器或生产版本；
+  NAS 页面仍为 v4.20.2。
+
+## v4.20.6 (2026-11-14) - 重启后自动上传恢复
+
+### 复发与根因
+- 2026-11-14 12:25 Mac 重启后，`com.ecs.auto-upload` 与 `com.ecs.auto-upload-watchdog` 均未进入当前用户的 launchd 域，上传进程、心跳、扫描心跳和日志全部缺失。
+- plist 文件存在、`plutil -lint` 通过，`launchctl print-disabled` 也显示 enabled；但 macOS Background Task Management 记录两个任务为 `legacy agent`，Disposition 为 `enabled, disallowed, notified`，启动解释器是 `/usr/bin/python3`。
+- 进一步验证发现，即使手动加载，launchd 启动的 CLI Python 仍无法读取 `Library/CloudStorage` 下的监听目录，TCC 日志持续报 `System Policy: Python ... deny(1) file-read-data`。手动启动只能临时生效，无法满足重启后的持续运行。
+
+### 防复发机制
+- 停用被系统拦截的 Python 型 LaunchAgent，改用隐藏的 `ECS Auto Upload.app` 登录项。该 App 在 macOS 中为 `Type: app`，BTM 状态为 `enabled + allowed + notified`。
+- `ECS Auto Upload.app` 已加入“完全磁盘访问权限”，由 App 作为 TCC 责任进程直接托管上传进程；实测 App → `supervise-auto-upload.sh` → `Python.app` 进程树可正常读取 Synology CloudStorage 发票目录。
+- 监管脚本持续检查上传进程、进程心跳和扫描心跳；子进程异常退出后 30 秒内自动重启，心跳超过 300 秒或扫描超过 600 秒时主动终止并重建上传进程。
+- `auto-on` 将主脚本、监管脚本和去重库安装到 `~/Library/Application Support/ECS-AutoUpload/`，全部移出 Synology Drive 同步目录。
+- 主脚本支持 `ECS_UPLOAD_DB_PATH`；首次安装时复制原 `_upload_log.db` 到稳定运行目录，后续仓库脚本与 App 共用该库，避免路径切换造成重复上传。
+- `auto-on` 会清理旧的 `com.ecs.auto-upload`/`com.ecs.auto-upload-watchdog` LaunchAgent，避免旧任务与 App 监管实例并存。
+- 新增启动与监管回归测试，锁定 App 登录项、Full Disk Access Python 路径、双心跳自愈、非同步代码目录和旧 LaunchAgent 清理。
+
+### 验证
+- `node --test nas/tests/*.test.js`：**31 passed / 0 failed**；`bash -n`、`py_compile`、`plutil -lint`、`git diff --check` 均通过。
+- 完整停止 App、监管进程和上传进程后，仅通过登录项 App 重新启动成功：上传 PID `25111`、监管 PID `25108`，扫描心跳在 3 秒内恢复。
+- 手动终止上传子进程后，监管进程自动拉起新进程，PID 由 `25111` 变为 `25325`，扫描心跳持续更新。
+- TCC 验证：最近的监听目录访问无 `System Policy: Python ... deny`；旧 LaunchAgent 已从当前 GUI 域移除。
+- 登录项与 BTM 验证：系统设置登录项包含 `ECS Auto Upload`；BTM 记录 `Type: app / enabled, allowed, notified`。
+- 生产库核对：`ID 315`，`storage_path=1/2026/11/1794641412772.pdf`，`file_size=96118`，`invoice_date=2026-11-01`，`status=draft`，`company_id=1`。
+- 真实 Chrome 生产实测：页面 `v4.20.2`，发票管理筛选“待提交”显示本次记录（Sam.Lu / 2026-11-01 / ¥0.00 / 未分类 / 待提交），Console 0 error、0 warning。
+- 本地文件已移入 `_imported/Nov 2026/`，`_failed/` 与待处理目录均为空。
+
+### 生产数据变更登记
+- 数据来源：`Finance/Expenses/ECS  Expenses/Nov 2026/【飞猪】广州-新加坡 新加坡-墨尔本 墨尔本-新加坡 新加坡-广州   ??100771364291 20-机票款凭证 报销凭证.pdf`（96,118 字节）。
+- 影响范围：`public.invoices` 新增 `ID 315` 1 行；`storage_path=1/2026/11/1794641412772.pdf`，`status=draft`，`company_id=1`，归属账号 `sam.lu@ecsomni.com`。
+- 验证状态：Storage 上传成功、生产库记录存在、本地文件已归档、Chrome 页面可见、Console 无错误。
+- 回滚基线：Git `8e12941bd39fc28a242154e62a044daeab4ef541`；修改前备份位于 `/private/tmp/ecs-auto-upload-backup-20261114-153107/`。
+- 本次只更新本机自动上传 helper，NAS 前端和数据库 Schema 未部署变更，生产页面仍为 `v4.20.2`。
+
+## v4.20.5 (2026-11-09) - 自动上传扫描停滞自愈与看门狗可靠性修复
+
+### 复发与根因
+- 2026-11-09 00:29:11 起，主进程 PID `52418` 仍存活且心跳正常，但每轮扫描均报 `[Errno 1] Operation not permitted: '.../ECS  Expenses'`，发票 `Nov 2026/1478229793.pdf` 滞留。
+- macOS TCC 日志显示同一时刻 `kTCCServiceSystemPolicyAllFiles` 授权为 `0`（拒绝），`kTCCServiceSystemPolicyDocumentsFolder` 为 `1`；长驻 Python 进程缓存了这次拒绝。00:38:24 对 LaunchAgent 执行 `kickstart -k` 后，新进程立即恢复扫描并在 5 秒内完成上传，证明重启可刷新授权。
+- 同一时刻 Synology Drive 日志出现 `FileAddEvent 1478229793.pdf`、`Failed to read file ... Operation timed out` 及 `UnlockAllLocksLocallyForPath ... /Business Related/`。监听目录和项目脚本都位于 Synology Drive 同步根目录 `~/Documents/Business Related/` 内，同步锁会瞬时阻断目录/脚本读取。
+- 看门狗确有两个设计缺陷：① 扫描心跳超时后，若监听目录当前不可读就只告警、永不重启，正好无法从本次缓存拒绝中恢复；② `watchdog.py` 位于同步目录内，00:29:23 launchd 读取脚本时报 `Operation not permitted`，看门狗静默漏跑；00:34 虽运行，但扫描心跳仅 317 秒（小于 600 秒阈值），仍未触发。
+
+### 防复发机制
+- 看门狗扫描停滞时无条件执行受控重启，不再因目录不可读而跳过；重启可刷新长驻进程缓存的 TCC 授权。
+- 看门狗增加 30 分钟最多 5 次的重启节流，超限只发本机通知，避免权限长期异常时反复重启。
+- 看门狗重启只使用 `launchctl kickstart`（失败再 `bootstrap`），不再回退到 `control.sh restart` 另起手工后台进程，避免双实例。
+- 看门狗安装到 `~/Library/Application Support/ECS-AutoUpload/watchdog.py`，移出 Synology Drive 同步目录，避免同步锁导致 launchd 无法读取脚本；`control.sh enable-auto` 每次安装时自动复制并校验。
+- 主进程新增连续扫描失败自愈：目录级扫描连续失败 12 次（约 60 秒）后主动 `exit 75`，由 launchd 以新进程身份重启；15 分钟冷却避免重启风暴，并发送本机通知。
+- 扫描时单文件 `stat` 失败只跳过该文件并下轮重试，不再因同步软件瞬时锁文件中断整轮；上传各阶段持续推进进程心跳，避免大文件被误判假死。
+- `control.sh status` 新增扫描心跳年龄、本次启动以来的扫描错误、看门狗运行次数与最近退出码，便于直接判断看门狗是否有效。
+
+### 生产数据变更登记
+- 数据来源：`Finance/Expenses/ECS  Expenses/Nov 2026/1478229793.pdf`（64,727 字节）。
+- 影响范围：`public.invoices` 新增 `ID 314` 1 行；`storage_path=1/2026/11/1794155908139.pdf`，`file_size=64727`，`invoice_date=2026-11-08`（OCR 识别后更新），`status=approved`，`company_id=1`，`uploaded_by=9467e38b-dc1e-4e89-9d06-c298550a16e5`。
+- 本地文件已移入 `_imported/Nov 2026/1478229793.pdf`；`_failed/` 无待重试发票，监听目录当前无待处理发票。
+- 回滚基线：Git `e267adb`；修改前备份位于 `/private/tmp/ecs-auto-upload-backup-20261109-004513/`。
+
+### 验证
+- `node --test nas/tests/*.test.js`：**27 passed / 0 failed**；`py_compile`、`bash -n`、`plutil -lint`、`git diff --check` 均通过。
+- 真实故障注入：将扫描心跳改旧至 700 秒后执行新版看门狗，日志记录“扫描心跳超时，判定扫描停滞，已执行重启”，主进程 PID 由 `79775` 变为 `80031`，扫描心跳随即恢复；全程仅 1 个上传进程。
+- 生产库核对 `ID 314` 与 Storage 路径、大小一致；看门狗已安装至 Application Support，安装文件与仓库 SHA256 一致。
+- 真实 Chrome 生产实测：页面 `v4.20.2`，发票管理首行为本次记录（Sam.Lu / 2026-11-08 / 中国电信股份有限公司广州分公司 / ¥384.00 / 通讯费 / 已通过），Console 0 error、0 warning。
+- 本次仅更新本机自动上传 helper；NAS 前端与数据库 Schema 未部署变更，生产页面继续保持 `v4.20.2`。
+
+## v4.20.4 (2026-11-05) - 自动上传扫描假死检测
+
+### 复发与根因
+- 2026-11-05 21:43 用户将 `dzfp_26447000002182383320_广州逸创网络有限公司_20261105022725.pdf` 放入 `Nov 2026/`；主进程 PID `13406` 存活，进程心跳和日志持续正常，但扫描始终返回 0 个文件，发票滞留约 19 分钟。
+- 用同一份代码、同一去重库手工执行 `scan_directory` 可以立即发现该文件；重启主进程后 22:02:36 立即完成上传并归档，证明 NAS 和文件本身正常。
+- 根因定位为长驻进程目录扫描静默失效：`os.walk` 默认 `onerror=None` 会吞掉权限/IO 错误，原心跳只证明循环还活着，不能证明监听目录实际可读；休眠/长时间运行后 macOS 文件访问状态变化是本次最可能的直接诱因（当前 launchd 测试任务可正常读取目录，重启后恢复）。
+
+### 防复发机制
+- 主进程新增扫描心跳 `/tmp/auto_upload_invoices.scan`，只有目录扫描成功时才更新。
+- `scan_directory` 先显式 `listdir` 校验监听根目录；`os.walk` 增加 `onerror` 记录，任何目录读取失败都会写错误日志并停止推进扫描心跳。
+- 看门狗新增扫描心跳检查：扫描心跳缺失或超过 600 秒未更新时重启主进程；若监听目录本身不可读，则只告警不重启，避免权限全局限入时反复重启。
+- 新增 `nas/tests/auto-upload-scan-health.test.js`，覆盖扫描成功、目录不可读、扫描停滞重启、权限缺失保护和启动宽限。
+
+### 生产数据变更登记
+- 数据来源：`Nov 2026/dzfp_26447000002182383320_广州逸创网络有限公司_20261105022725.pdf`。
+- 影响范围：`public.invoices` 新增 `ID 311` 1 行；`storage_path=1/2026/11/1793887355328.pdf`，`file_size=69793`，`invoice_date=2026-11-01`，`status=draft`，`company_id=1`。
+- 本地文件已移入 `_imported/Nov 2026/`；`_failed/` 无待重试发票，监听目录当前无待处理发票。
+- 回滚基线：Git `7851bd0`；修改前备份位于 `/private/tmp/ecs-auto-upload-backup-20261105-2205/`。
+
+### 验证
+- `node --test nas/tests/*.test.js`、`bash -n nas/scripts/control.sh`、`python3 -m py_compile nas/scripts/auto_upload_invoices.py nas/scripts/watchdog.py` 通过。
+- 重启后扫描心跳持续更新，主进程与 watchdog 正常运行，生产库 `ID 311` 与页面记录一致。
+- 本次仅更新本机自动上传 helper；NAS 前端与数据库 Schema 未部署变更，生产页面继续保持 `v4.20.2`。
+
+## v4.20.3 (2026-11-04) - 自动上传守护复发修复
+
+### 复发与根因
+- 2026-11-04 自动上传再次停止：`com.ecs.auto-upload` 与 `com.ecs.auto-upload-watchdog` 均未加载到当前用户的 launchd 域，上传进程、PID、心跳和日志均不存在。
+- 两个 plist 文件仍存在且 `plutil -lint` 通过；本地 SQLite 最后一条成功记录为 2026-11-02 09:43，`Nov 2026` 目录中的 1 张发票从 11 月 2 日起未扫描。
+- `control.sh enable-auto` 原先使用旧式 `launchctl load` 且吞掉错误，没有校验服务是否真正加载；同时 watchdog 缺少启动宽限期，实测会在新进程启动 3 秒、心跳尚未生成时将主进程杀掉。
+
+### 防复发机制
+- watchdog 新增 120 秒启动宽限期，并忽略上一实例遗留的旧心跳，避免开机或重载时误杀正在启动的主进程。
+- `auto-on` 改为 `launchctl enable/bootstrap/kickstart`，主监听先启动并等待 PID 建立后再启动 watchdog，最后校验两个 LaunchAgent 均已加载。
+- `status` 同时显示监听进程、主 LaunchAgent、watchdog LaunchAgent 状态，不再只检查 PID。
+- 新增 `nas/tests/auto-upload-watchdog.test.js`，覆盖启动宽限、旧心跳、超时恢复和 control.sh 加载校验。
+
+### 恢复与生产数据变更登记
+- 数据来源：`Nov 2026/dzfp_26952000004695499186_?? 市雅壳科技有限 ??_2026 1103190216.pdf`。
+- 影响范围：`public.invoices` 新增 `ID 309` 1 行；Storage 路径 `1/2026/11/1793790958497.pdf`，`status=draft`，`invoice_date=2026-11-01`，`file_size=274001`，归属 `sam.lu@ecsomni.com`（公司 1）。
+- 本地文件已移入 `_imported/Nov 2026/`；`_failed/` 无待重试发票，监听目录无待处理发票。
+- 回滚基线：Git `77ecd1a9bf4ba4d4d8fa84f7b54e80093dce8aaa`；修改前文件备份位于 `/private/tmp/ecs-auto-upload-backup-20261104-1920/`。
+
+### 验证
+- Node 全量回归：`16 passed / 0 failed`；`bash -n nas/scripts/control.sh` 通过。
+- 重传测试已改为静默日志，复核生产库 `ID >= 309` 仅有真实补传记录 `ID 309`，无测试数据残留。
+- LaunchAgent 与 watchdog 均加载成功；主监听 PID `13406` 运行中，watchdog 实测记录“检查正常”。
+- 真实 Chrome 生产实测：页面 `v4.20.2`，发票管理首行显示本次补传记录（Sam.Lu / 2026-11-01 / ¥0.00 / 未分类 / 待提交），Console 0 error、0 warning。
+- 本次仅更新本机自动上传 helper；NAS 前端与数据库 Schema 未部署变更，生产页面继续保持 `v4.20.2`。
+
+## v4.20.2 (2026-11-02)
+
+### 发票上传与 OCR 一致性修复
+- 自动上传在上传链路中增加公网入口 `https://expense.bsctradingpty.top:9443`，局域网和 Tailscale 都不可达时自动切换，避免 3 张发票滞留本地。
+- 修复本地去重记录在 NAS 数据被删除后仍提前跳过的问题；文件会真正重新上传，而不是只记录“应重传”。
+- 修复监听进程退出时误删新实例 PID 文件的问题，避免看门狗启动阶段误判并反复重启。
+- 已审批发票不再显示 OCR 操作，前后端同时禁止重新识别，避免 `service_role` 绕过审批锁定。
+- OCR 服务已直接保存识别结果时，前端不再重复提交一次；消除“后端已保存但页面报错”的假失败。
+- 新增回归测试，覆盖公网容灾、审批锁定和 OCR 重复保存。
+
+### 生产数据变更登记
+- 数据来源：`Oct 2026` 文件夹中用户重新放入的 3 张 PDF 发票。
+- 影响范围：`public.invoices` 新增 `ID 298-300` 共 3 行，对应 3 个 Storage 对象；均归属 `sam.lu@ecsomni.com`。
+- 发票核对：
+  - `ID 298`：`26337000000901426389`，2026-10-26，阿里云计算有限公司，¥95.00，草稿
+  - `ID 299`：`26442000012340132411`，2026-10-27，广州市炳胜餐饮有限公司，¥696.00，草稿
+  - `ID 300`：`26442000012421861291`，2026-10-29，广州阅盈餐饮管理有限责任公司天河第二分公司，¥284.00，草稿
+- 备份路径：`/volume1/CodexBackup/ecs-expense/pre-v4.20.2-20261102-145738/postgres-20261102-145738.dump`
+- 备份 SHA256：`ae94ae5ef1900b09d862bd0002fd4e4d81fc430e5cf0b5b539a820f706d1f4c4`
+
+### 验证
+- Node 回归：**12 passed / 0 failed**。
+- NAS 部署文件与本机 MD5 一致；公网兜底连接实测成功。
+- 3 个 Storage 原件查询均返回 `HTTP 200`；OCR 后发票号、日期、商家、金额、地点均正确。
+- 自动上传监听与看门狗均运行中，心跳正常，`Oct 2026` 待处理目录已清空并归档到 `_imported/Oct 2026`。
+- 真实 Chrome 生产实测：版本 `v4.20.2`，发票管理页最上方显示上述 3 条“待提交/未分类”记录；已审批记录不显示 OCR 按钮；Console 无 error。
+
 ## v4.20.1 (2026-10-28)
 
 ### 公网首屏与缓存优化
